@@ -1,16 +1,16 @@
 {
   "cursor": [
     "IDE",
-    "Cursor IDE (iOS)",
-    "CLI",
-    "cursor.com",
-    "Cloud Agents",
-    "Automations",
-    "Review Agents",
+    "Grok Build: Terminal UI",
+    "Grok Build: iOS",
+    "Grok Build: cursor.com",
+    "Grok Build: Cloud Agents",
+    "Grok Build: Automations",
+    "Grok Build: Review Agents",
+    "Grok Build: Dashboard",
     "Grok Bot",
-    "Third-party models",
     "Origin",
-    "Enterprise Dashboard"
+    "Third-party Model Providers"
   ],
   "deepgram": [
     "STT Batch API",
