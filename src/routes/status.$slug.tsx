@@ -31,7 +31,7 @@ export const Route = createFileRoute("/status/$slug")({
     if (!svc) return { meta: [{ title: "Service not found | Signalroom" }, { name: "robots", content: "noindex" }] };
     const src = SOURCES[svc.source]!;
     const last = loaderData?.last;
-    const t = `Is ${svc.name} down? Live status & outage history | Signalroom`;
+    const t = `Is ${svc.name} down? Live server status & outage history | Signalroom`;
     const d = last
       ? `Is ${svc.name} down right now? Live from ${src.label}'s official status feed, refreshed every minute. Last incident ${last.date}${last.recent ? `; ${last.recent}` : ""}, with durations.`
       : `Is ${svc.name} down right now? Live reading from ${src.label}'s official status feed, refreshed every minute, with active incidents, affected components and what to try next.`;
