@@ -3,7 +3,7 @@ import { queryOptions, useSuspenseQuery } from "@tanstack/react-query";
 import { ArrowLeft, ArrowUpRight } from "lucide-react";
 import { getSourceReading, getSourceHistory } from "@/lib/status.functions";
 import { LEVEL_LABEL, SOURCES, relevantIncidents, serviceLevel, componentLevel, componentLabel, historyFor, historyStats, incidentMinutes, fmtDuration, type Level, type Service, type PastIncident } from "@/lib/services";
-import { STATUS_PAGES, statusPage } from "@/lib/status-pages";
+import { relatedStatusPages, statusPage } from "@/lib/status-pages";
 import { OfferSlot } from "@/components/OfferSlot";
 import { PASSWORD_MANAGER_PAGES } from "@/monetize.config";
 
@@ -64,7 +64,7 @@ function StatusPage() {
   const incidents = r.ok ? relevantIncidents(svc, r.incidents) : [];
   const maint = r.ok ? relevantIncidents(svc, r.maintenances).slice(0, 5) : [];
   const answer = verdict(svc, level, src.label);
-  const siblings = STATUS_PAGES.filter((s) => s.id !== svc.id && (s.source === svc.source || s.category === svc.category)).slice(0, 12);
+  const siblings = relatedStatusPages(svc);
   const faq = [
     { q: `Is ${svc.name} down right now?`, a: `This page shows a live reading from ${src.label}'s official status feed (${src.page}), refreshed every minute. If it says operational but ${svc.name} fails for you, the problem is likely local to your account, network or region.` },
     { q: `Why is ${svc.name} not working for me if the status is operational?`, a: svc.tip },
