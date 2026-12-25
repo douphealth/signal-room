@@ -1,131 +1,169 @@
-import { createFileRoute, Link, notFound } from "@tanstack/react-router";
-import { queryOptions, useSuspenseQuery } from "@tanstack/react-query";
+import { createFileRoute, notFound } from "@tanstack/react-router";
+import { queryOptions, useQuery } from "@tanstack/react-query";
 import { ArrowLeft, ArrowUpRight } from "lucide-react";
-import { getSourceReading, getSourceHistory } from "@/lib/status.functions";
-import { LEVEL_LABEL, SOURCES, relevantIncidents, serviceLevel, componentLevel, componentLabel, historyFor, historyStats, incidentMinutes, fmtDuration, type Level, type Service, type PastIncident } from "@/lib/services";
-import { relatedStatusPages, statusPage } from "@/lib/status-pages";
+import { getPageHistory, getPageNow } from "@/lib/status.functions";
+import { LEVEL_LABEL, SOURCES, fmtDuration, type Incident, type Level } from "@/lib/services";
+import { pageFor, relatedPages, serviceById, type StatusPageDef } from "@/lib/pages";
+import type { PageHistory, PageNow } from "@/lib/board";
+import { parseArticle, type Article } from "@/lib/article";
+import { ArticleBody, OnThisPage, Sources } from "@/components/ArticleBody";
+import { SiteFooter, SiteHeader } from "@/components/SiteChrome";
 import { OfferSlot } from "@/components/OfferSlot";
 import { PASSWORD_MANAGER_PAGES } from "@/monetize.config";
 
-const readingQuery = (source: string) => queryOptions({ queryKey: ["reading", source], queryFn: () => getSourceReading({ data: { source } }), refetchInterval: 60_000, staleTime: 30_000 });
-const historyQuery = (source: string) => queryOptions({ queryKey: ["history", source], queryFn: () => getSourceHistory({ data: { source } }), staleTime: 600_000 });
+const TEXTS = import.meta.glob<string>("../content/status/*.md", { query: "?raw", import: "default" });
+const nowQuery = (slug: string) => queryOptions({ queryKey: ["page-now", slug], queryFn: () => getPageNow({ data: { slug } }), refetchInterval: 60_000, staleTime: 30_000 });
 const day = (iso?: string) => (iso ? new Date(iso).toLocaleDateString("en-GB", { timeZone: "UTC", day: "numeric", month: "short", year: "numeric" }) : "—");
-
-/** Per-page history summary, shared by head() and the page so both say the same thing. */
-function summarize(svc: Service, h: { ok: boolean; fetchedAt: string; items: PastIncident[] }) {
-  const { items, unscoped } = historyFor(svc, h.ok ? h.items : []);
-  return { ok: h.ok, unscoped, items, stats: historyStats(items, Date.parse(h.fetchedAt), h.ok ? h.items : []) };
-}
+const fmt = (iso?: string) => (iso ? new Date(iso).toUTCString().replace(" GMT", " UTC") : "—");
 
 export const Route = createFileRoute("/status/$slug")({
-  loader: async ({ params, context }) => {
-    const svc = statusPage(params.slug);
-    if (!svc) throw notFound();
-    const [, h] = await Promise.all([context.queryClient.ensureQueryData(readingQuery(svc.source)), context.queryClient.ensureQueryData(historyQuery(svc.source))]);
-    const { ok, stats } = summarize(svc, h);
-    const last = ok && stats.last ? { date: day(stats.last.startedAt), recent: stats.exact90 ? `${stats.last90} in the past 90 days` : stats.exact30 ? `${stats.last30} in the past 30 days` : "" } : null;
-    return { slug: svc.id, last };
+  // The readings are in the page already and useQuery renews them; a failed reload must never replace the page.
+  staleTime: Infinity,
+  loader: async ({ params }) => {
+    const page = pageFor(params.slug);
+    if (!page) throw notFound();
+    const load = page.kind === "guide" ? TEXTS[`../content/status/${page.slug}.md`] : undefined;
+    const [text, now, hist] = await Promise.all([load ? load() : "", getPageNow({ data: { slug: page.slug } }), getPageHistory({ data: { slug: page.slug } })]);
+    return { slug: page.slug, text, now, hist };
   },
   head: ({ loaderData }) => {
-    const svc = loaderData ? statusPage(loaderData.slug) : undefined;
-    if (!svc) return { meta: [{ title: "Service not found | Signalroom" }, { name: "robots", content: "noindex" }] };
-    const src = SOURCES[svc.source]!;
-    const last = loaderData?.last;
-    const t = `Is ${svc.name} down? Live server status & outage history | Signalroom`;
-    const d = last
-      ? `Is ${svc.name} down right now? Live from ${src.label}'s official status feed, refreshed every minute. Last incident ${last.date}${last.recent ? `; ${last.recent}` : ""}, with durations.`
-      : `Is ${svc.name} down right now? Live reading from ${src.label}'s official status feed, refreshed every minute, with active incidents, affected components and what to try next.`;
-    return { meta: [{ title: t }, { name: "description", content: d }, { property: "og:title", content: `Is ${svc.name} down?` }, { property: "og:description", content: d }, { property: "og:type", content: "website" }, { name: "twitter:card", content: "summary" }] };
+    const page = loaderData ? pageFor(loaderData.slug) : undefined;
+    if (!page) return { meta: [{ title: "Service not found | Signalroom" }, { name: "robots", content: "noindex" }] };
+    return { meta: [
+      { title: page.kind === "guide" ? page.title : `${page.title} | Signalroom` },
+      { name: "description", content: page.desc },
+      { property: "og:title", content: page.title }, { property: "og:description", content: page.desc },
+      { property: "og:type", content: "website" }, { name: "twitter:card", content: "summary" },
+      // Pages that only show a live reading stay open for visitors but out of the search index (see lib/pages.ts).
+      ...(page.kind === "live" ? [{ name: "robots", content: "noindex, follow" }] : []),
+    ] };
   },
-  notFoundComponent: () => <main className="mx-auto max-w-xl px-5 py-32 text-center"><h1 className="text-4xl font-bold">Service not tracked</h1><Link to="/" className="mt-6 inline-block text-primary">← Back to the status board</Link></main>,
+  notFoundComponent: () => <><SiteHeader /><main className="mx-auto max-w-xl px-5 py-24 text-center"><h1 className="text-4xl font-bold">Service not tracked</h1><p className="mt-3 text-muted-foreground">There is no status page at this address.</p><a href="/" className="mt-6 inline-flex min-h-11 items-center text-primary">Back to the status board</a></main><SiteFooter /></>,
   component: StatusPage,
 });
 
 const TONE: Record<Level, string> = { operational: "text-ok", degraded: "text-warn", partial: "text-partial", major: "text-major", maintenance: "text-maint", unknown: "text-unknown" };
-const fmt = (iso?: string) => (iso ? new Date(iso).toUTCString().replace(" GMT", " UTC") : "—");
+const DOT: Record<Level, string> = { operational: "bg-ok", degraded: "bg-warn", partial: "bg-partial", major: "bg-major", maintenance: "bg-maint", unknown: "bg-unknown" };
 
-function verdict(svc: Service, level: Level, label: string): string {
-  if (level === "operational") return `No. ${svc.name} is operational according to ${label}'s official status page, with no active incident affecting it.`;
-  if (level === "maintenance") return `${svc.name} is under scheduled maintenance according to ${label}'s official status page. Some features may be briefly unavailable.`;
-  if (level === "unknown") return `We could not get a current reading for ${svc.name} from ${label}'s official status feed. Check the official page linked below.`;
-  return `Yes, ${label} reports a problem: ${LEVEL_LABEL[level].toLowerCase()} affecting ${svc.name}. Details of the incident are below.`;
+function verdict(name: string, { level, byIncident, components, retired }: PageNow, label: string): string {
+  if (retired) return `No official feed can say it. ${label} has retired its public status page, and the old feed, last written to in ${retired}, still claims that all is well. Below is how to find out for yourself.`;
+  if (level === "operational") return `No. ${name} is operational according to ${label}'s official status page, with no active incident affecting it.`;
+  if (level === "maintenance") return `${name} is under scheduled maintenance according to ${label}'s official status page. Some features may be briefly unavailable.`;
+  if (level === "unknown") return `We could not get a current reading for ${name} from ${label}'s official status feed. Check the official page linked below.`;
+  if (byIncident) return `In part. ${components.every((c) => c.level === "operational") ? `All parts of ${name} are marked as working` : `No part of ${name} is marked as badly as that`}, but the official status page also lists an open incident rated ${level === "major" ? "major" : "minor"}.`;
+  if (level === "degraded") return `Partly. ${name} works, but its official status page reports a minor problem or reduced speed.`;
+  if (level === "partial") return `Partly. The official status page reports a partial outage of ${name}: some customers or functions are affected.`;
+  return `Yes, at least in part. The official status page rates a current problem with ${name} as major.`;
+}
+
+function State({ level }: { level: Level }) {
+  return <span className={`inline-flex items-center gap-2 whitespace-nowrap font-medium ${TONE[level]}`}><span aria-hidden="true" className={`h-2 w-2 shrink-0 rounded-full ${DOT[level]}`} />{LEVEL_LABEL[level]}</span>;
 }
 
 function StatusPage() {
-  const { slug } = Route.useLoaderData();
-  const svc = statusPage(slug)!;
-  const src = SOURCES[svc.source]!;
-  const { data: r } = useSuspenseQuery(readingQuery(svc.source));
-  const { data: h } = useSuspenseQuery(historyQuery(svc.source));
-  const hist = summarize(svc, h);
-  const st = hist.stats;
-  const who = hist.unscoped ? src.label : svc.name;
-  const { level, matched } = serviceLevel(svc, r);
-  const incidents = r.ok ? relevantIncidents(svc, r.incidents) : [];
-  const maint = r.ok ? relevantIncidents(svc, r.maintenances).slice(0, 5) : [];
-  const answer = verdict(svc, level, src.label);
-  const siblings = relatedStatusPages(svc);
-  const faq = [
-    { q: `Is ${svc.name} down right now?`, a: `This page shows a live reading from ${src.label}'s official status feed (${src.page}), refreshed every minute. If it says operational but ${svc.name} fails for you, the problem is likely local to your account, network or region.` },
-    { q: `Why is ${svc.name} not working for me if the status is operational?`, a: svc.tip },
-    { q: `Where is the official ${svc.name} status page?`, a: `${src.label} publishes status at ${src.page}. Signalroom reads its public Statuspage feed and links every incident back to the original.` },
-    { q: `What does ${svc.name} cover on this page?`, a: svc.components?.length ? `${svc.note}. Signalroom tracks these official components: ${svc.components.map(componentLabel).join(", ")}.` : `${svc.note}. All components on ${src.label}'s status page are included.` },
-    ...(hist.ok && st.last ? [
-      { q: `When was the last ${svc.name} outage?`, a: `The most recent ${who} incident on ${src.label}'s status page started ${day(st.last.startedAt)}: "${st.last.name}" (impact: ${st.last.impact}${incidentMinutes(st.last) !== undefined ? `, resolved after ${fmtDuration(incidentMinutes(st.last)!)}` : st.last.resolvedAt ? "" : ", not yet resolved"}).${hist.unscoped ? ` ${src.label}'s feed does not say which products each incident affected, so this may not have involved ${svc.name}.` : ""}` },
-      { q: `How often does ${svc.name} go down?`, a: `${src.label} published ${st.exact90 ? "" : "at least "}${st.last90} ${who} incident${st.last90 === 1 ? "" : "s"} in the past 90 days and ${st.exact30 ? "" : "at least "}${st.last30} in the past 30${st.exact90 ? "" : ` (its public feed only lists incidents back to ${day(st.since)})`}. Across the ${st.total} most recent (since ${day(st.since)}), ${st.major} had major or critical impact${st.medianMinutes !== undefined ? ` and the median time to resolution was ${fmtDuration(st.medianMinutes)}` : ""}. Most incidents are partial, affecting one feature or region rather than the whole service.` },
-    ] : []),
-    { q: `Does Signalroom test ${svc.name} itself?`, a: `No. Signalroom does not run synthetic probes or collect user reports. It only shows what ${src.label} publishes, so an outage appears here once the provider acknowledges it.` },
+  const { slug, text, now: first, hist } = Route.useLoaderData();
+  const page = pageFor(slug)!;
+  const src = SOURCES[page.svc.source]!;
+  const { data: now } = useQuery({ ...nowQuery(slug), initialData: first, initialDataUpdatedAt: Date.parse(first.checkedAt) || 0 });
+  const name = page.svc.name;
+  const article: Article | null = text ? parseArticle(text) : null;
+  const firstHeading = article ? article.blocks.findIndex((b) => b.t === "h2") : -1;
+  const lead = article ? { ...article, blocks: article.blocks.slice(0, firstHeading) } : null;
+  const body = article ? { ...article, blocks: article.blocks.slice(firstHeading) } : null;
+  const toc = [
+    ...(page.parts.length ? [{ id: "parts", label: `${name}, part by part` }] : []),
+    ...(now.retired ? [] : [{ id: "incidents", label: "Open incidents" }]),
+    ...(body?.blocks.flatMap((b) => (b.t === "h2" ? [{ id: b.id, label: b.x }] : [])) ?? []),
+    { id: "latest", label: now.retired ? "Last entries of the old feed" : "Newest entries in the feed" },
   ];
-  const ld = JSON.stringify({ "@context": "https://schema.org", "@type": "FAQPage", mainEntity: faq.map((x) => ({ "@type": "Question", name: x.q, acceptedAnswer: { "@type": "Answer", text: x.a } })) }).replace(/</g, "\\u003c");
   return (
-    <main className="mx-auto max-w-4xl px-5 py-10">
-      <Link to="/" className="inline-flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground"><ArrowLeft className="h-4 w-4" />All services</Link>
-      <p className="mt-8 font-mono text-xs uppercase tracking-[0.2em] text-muted-foreground">{svc.category} · live status</p>
-      <h1 className="mt-2 text-4xl font-bold tracking-tight md:text-6xl">Is {svc.name} down?</h1>
-      <section className="mt-8 rounded-2xl border border-border bg-card p-6" aria-live="polite">
-        <p className={`font-mono text-sm font-semibold uppercase ${TONE[level]}`}>{LEVEL_LABEL[level]}{r.stale ? " · cached reading" : ""}</p>
-        <p className="mt-3 text-xl leading-relaxed">{answer}</p>
-        <p className="mt-4 font-mono text-xs text-muted-foreground">Checked {fmt(r.lastAttemptAt ?? r.fetchedAt)} · provider updated {fmt(r.updatedAt)} · source <a href={src.page} target="_blank" rel="noreferrer" className="underline-offset-4 hover:underline">{src.label} status <ArrowUpRight className="inline h-3 w-3" /></a></p>
-      </section>
+    <>
+      <SiteHeader />
+      <main className="mx-auto max-w-4xl px-4 pt-8 sm:px-5">
+        <a href="/" className="inline-flex min-h-11 items-center gap-2 text-sm text-muted-foreground hover:text-foreground"><ArrowLeft aria-hidden="true" className="h-4 w-4" />All services</a>
+        <p className="mt-4 font-mono text-xs uppercase tracking-[0.2em] text-muted-foreground">{page.svc.category} · live status</p>
+        <h1 className="mt-2 text-4xl font-bold tracking-tight md:text-6xl">Is {name} down?</h1>
+        <section className="mt-8 rounded-2xl border border-border bg-card p-6" aria-live="polite">
+          <p className={`font-mono text-sm font-semibold uppercase ${TONE[now.level]}`}>{LEVEL_LABEL[now.level]}{now.stale ? " · cached reading" : ""}</p>
+          <p className="mt-3 text-xl leading-relaxed">{verdict(name, now, src.label)}{now.incidentTotal > 0 && <> <a href="#incidents" className="text-primary underline underline-offset-4">See the {now.incidentTotal === 1 ? "open incident" : `${now.incidentTotal} open incidents`}</a>.</>}</p>
+          <p className="mt-4 font-mono text-xs leading-relaxed text-muted-foreground">{now.retired ? <>Old feed read {fmt(now.checkedAt)}</> : <>Checked {fmt(now.checkedAt)} · provider updated {fmt(now.changedAt)}</>}{now.headline && <> · provider&apos;s headline <q data-provider>{now.headline}</q></>} · source <a href={src.page} target="_blank" rel="noreferrer" className="underline underline-offset-4 hover:text-foreground">{src.label} status <ArrowUpRight aria-hidden="true" className="inline h-3 w-3" /></a></p>
+        </section>
 
-      <section className="mt-10"><h2 className="text-2xl font-bold">Active {svc.name} incidents</h2>
-        {incidents.length ? <ul className="mt-4 space-y-3">{incidents.map((i) => <li key={i.id} className="rounded-xl border border-border p-4"><a href={i.link} target="_blank" rel="noreferrer" className="font-semibold hover:text-primary">{i.name} <ArrowUpRight className="inline h-3 w-3" /></a><p className="mt-1 font-mono text-[11px] text-muted-foreground">{i.status} · impact {i.impact} · updated {fmt(i.updatedAt)}</p>{i.latest && <p className="mt-2 text-sm text-muted-foreground">{i.latest}</p>}</li>)}</ul>
-          : <p className="mt-3 text-muted-foreground">No unresolved incidents affecting {svc.name} are published right now.</p>}
-      </section>
+        {lead && <div className="mt-2 text-lg"><ArticleBody article={lead} /></div>}
+        {article && <OnThisPage items={toc} />}
 
-      {matched.length > 0 && <section className="mt-10"><h2 className="text-2xl font-bold">{svc.name} components</h2>
-        <div className="mt-4 overflow-x-auto rounded-xl border border-border"><table className="w-full text-sm"><thead><tr className="text-left font-mono text-[11px] uppercase text-muted-foreground"><th className="p-3">Component</th><th className="p-3">Status</th></tr></thead>
-          <tbody>{matched.slice(0, 40).map((c) => { const l = componentLevel(c.status); return <tr key={c.name} className="border-t border-border"><td className="p-3">{componentLabel(c.name)}</td><td className={`p-3 font-medium ${TONE[l]}`}>{LEVEL_LABEL[l]}</td></tr>; })}</tbody></table></div></section>}
+        {page.parts.length > 0 && <Parts page={page} now={now} />}
+        {!now.retired && <OpenIncidents name={name} now={now} official={src.page} />}
+        {now.components.length > 1 && <Components name={name} now={now} official={src.page} />}
+        {now.work.length > 0 && <section className="mt-12"><h2 className="text-2xl font-bold tracking-tight">Planned maintenance</h2><ul className="mt-3 text-sm">{now.work.map((m) => <li key={m.id}><a data-provider href={m.link} target="_blank" rel="noreferrer" className="flex min-h-11 flex-wrap items-center gap-x-3 hover:text-primary">{m.name}<span className="font-mono text-[11px] text-muted-foreground">{fmt(m.startsAt)} to {fmt(m.endsAt)}</span></a></li>)}</ul></section>}
 
-      {maint.length > 0 && <section className="mt-10"><h2 className="text-2xl font-bold">Scheduled maintenance</h2><ul className="mt-4 space-y-2 text-sm">{maint.map((m) => <li key={m.id}><a href={m.link} target="_blank" rel="noreferrer" className="hover:text-primary">{m.name}</a> <span className="font-mono text-[11px] text-muted-foreground">{fmt(m.startsAt)} → {fmt(m.endsAt)}</span></li>)}</ul></section>}
+        {body ? <ArticleBody article={body} /> : <FirstChecks page={page} official={src.page} label={src.label} />}
+        <History name={name} label={src.label} hist={hist} retired={now.retired} />
+        {PASSWORD_MANAGER_PAGES.has(page.svc.id) && <OfferSlot id="password-manager" context={name} />}
+        {article && <Sources article={article} />}
 
-      {hist.ok && <section className="mt-10"><h2 className="text-2xl font-bold">{svc.name} outage history</h2>
-        {st.total ? <>
-          <p className="mt-2 text-sm text-muted-foreground">From {src.label}'s published incident history: the {st.total} most recent {who} incidents, back to {day(st.since)}.{hist.unscoped ? ` ${src.label}'s feed does not say which products each incident affected, so these cover all of ${src.label}, not only ${svc.name}.` : ""}</p>
-          <dl className="mt-4 grid grid-cols-2 gap-3 md:grid-cols-4">
-            <div className="rounded-xl border border-border p-4"><dt className="font-mono text-[11px] uppercase text-muted-foreground">Last incident</dt><dd className="mt-1 text-lg font-semibold">{day(st.last?.startedAt)}</dd></div>
-            <div className="rounded-xl border border-border p-4"><dt className="font-mono text-[11px] uppercase text-muted-foreground">Past 30 days</dt><dd className="mt-1 text-lg font-semibold">{st.last30}{st.exact30 ? "" : "+"}</dd></div>
-            <div className="rounded-xl border border-border p-4"><dt className="font-mono text-[11px] uppercase text-muted-foreground">Past 90 days</dt><dd className="mt-1 text-lg font-semibold">{st.last90}{st.exact90 ? "" : "+"}</dd></div>
-            <div className="rounded-xl border border-border p-4"><dt className="font-mono text-[11px] uppercase text-muted-foreground">Median fix time</dt><dd className="mt-1 text-lg font-semibold">{st.medianMinutes !== undefined ? fmtDuration(st.medianMinutes) : "—"}</dd></div>
-          </dl>
-          <div className="mt-4 overflow-x-auto rounded-xl border border-border"><table className="w-full text-sm"><thead><tr className="text-left font-mono text-[11px] uppercase text-muted-foreground"><th className="p-3">Started (UTC)</th><th className="p-3">Incident</th><th className="p-3">Impact</th><th className="p-3">Duration</th></tr></thead>
-            <tbody>{hist.items.slice(0, 15).map((i) => { const m = incidentMinutes(i); return <tr key={i.id} className="border-t border-border align-top"><td className="whitespace-nowrap p-3 font-mono text-xs">{day(i.startedAt)}</td><td className="p-3"><a href={i.link} target="_blank" rel="noreferrer" className="hover:text-primary">{i.name}</a></td><td className="p-3 capitalize">{i.impact}</td><td className="whitespace-nowrap p-3">{m !== undefined ? fmtDuration(m) : i.resolvedAt ? "—" : "ongoing"}</td></tr>; })}</tbody></table></div>
-        </> : <p className="mt-3 text-muted-foreground">{src.label}'s published history (its {h.items.length} most recent incidents) contains none that affected {svc.name}.</p>}
-      </section>}
-
-      <section className="mt-10"><h2 className="text-2xl font-bold">{svc.name} not working? What to try</h2>
-        <ol className="mt-4 list-decimal space-y-2 pl-5 text-muted-foreground"><li>{svc.tip}</li><li>Open the official <a href={src.page} target="_blank" rel="noreferrer" className="text-primary">{src.label} status page</a> for the full incident history.</li><li>Try another network or device to rule out a local connection or DNS issue.</li><li>Sign out and back in, or clear the app cache, if only your account is affected.</li></ol>
-      </section>
-
-      {PASSWORD_MANAGER_PAGES.has(svc.id) && <OfferSlot id="password-manager" context={svc.name} />}
-
-      <section className="mt-10"><h2 className="text-2xl font-bold">Frequently asked questions</h2>
-        <div className="mt-4 divide-y divide-border rounded-xl border border-border">{faq.map((x) => <div key={x.q} className="p-5"><h3 className="font-semibold">{x.q}</h3><p className="mt-2 leading-relaxed text-muted-foreground">{x.a}</p></div>)}</div>
-        <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: ld }} />
-      </section>
-
-      {siblings.length > 0 && <section className="mt-10"><h2 className="text-2xl font-bold">Related status pages</h2>
-        <div className="mt-4 flex flex-wrap gap-2">{siblings.map((s) => <Link key={s.id} to="/status/$slug" params={{ slug: s.id }} className="rounded-full border border-border px-3 py-1.5 text-sm hover:border-primary">Is {s.name} down?</Link>)}</div></section>}
-    </main>
+        <section className="mt-12"><h2 className="text-2xl font-bold tracking-tight">Status guides for other services</h2>
+          <div className="mt-4 flex flex-wrap gap-2">{relatedPages(page).map((p) => <a key={p.slug} href={`/status/${p.slug}`} className="inline-flex min-h-11 items-center rounded-full border border-border px-4 text-sm hover:border-primary">{p.svc.name}</a>)}<a href="/#all-services" className="inline-flex min-h-11 items-center px-2 text-sm text-primary">All services</a></div></section>
+      </main>
+      <SiteFooter />
+    </>
   );
+}
+
+/** One block per product of the company; old addresses such as /status/github-actions lead here. */
+function Parts({ page, now }: { page: StatusPageDef; now: PageNow }) {
+  return <section className="mt-12" aria-labelledby="parts"><h2 id="parts" className="scroll-mt-20 text-2xl font-bold tracking-tight">{page.svc.name}, part by part</h2>
+    <div className="mt-4 grid gap-3 md:grid-cols-2">{page.parts.map(({ id, anchor }) => {
+      const s = serviceById(id)!, part = now.parts.find((p) => p.id === id);
+      return <article key={id} id={anchor} className="scroll-mt-20 rounded-2xl border border-border bg-card p-5 target:border-primary">
+        <div className="flex flex-wrap items-center justify-between gap-2"><h3 className="text-lg font-semibold">{s.name}</h3><span className="text-sm"><State level={part?.level ?? "unknown"} /></span></div>
+        <p className="mt-2 text-sm leading-relaxed text-muted-foreground">{s.note}. {s.tip}</p>
+        {part && part.components.length > 1 && <ul className="mt-3 space-y-1 text-sm">{part.components.map((c, i) => <li key={i} className="flex justify-between gap-3"><span data-provider className="min-w-0 break-words text-muted-foreground">{c.name}</span><State level={c.level} /></li>)}</ul>}
+      </article>;
+    })}</div>
+  </section>;
+}
+
+function OpenIncidents({ name, now, official }: { name: string; now: PageNow; official: string }) {
+  return <section className="mt-12" aria-labelledby="incidents"><h2 id="incidents" className="scroll-mt-20 text-2xl font-bold tracking-tight">Open {name} incidents</h2>
+    {now.incidents.length ? <><ul className="mt-4 space-y-3">{now.incidents.map((i: Incident) => <li key={i.id} className="rounded-xl border border-border p-4">
+      <a href={i.link} target="_blank" rel="noreferrer" className="inline-flex min-h-11 items-center font-semibold hover:text-primary"><span><span data-provider>{i.name}</span> <ArrowUpRight aria-hidden="true" className="inline h-3 w-3" /></span></a>
+      <p className="font-mono text-[11px] text-muted-foreground">{i.status.replaceAll("_", " ")} · impact {i.impact} · updated {fmt(i.updatedAt)}</p>
+      {i.latest && <p className="mt-2 text-sm text-muted-foreground">Provider: <q data-provider cite={i.link}>{i.latest}</q></p>}</li>)}</ul>
+      {now.incidentTotal > now.incidents.length && <p className="mt-3 text-sm text-muted-foreground">{now.incidentTotal - now.incidents.length} more on the <a href={official} target="_blank" rel="noreferrer" className="text-primary underline underline-offset-4">official status page</a>.</p>}</>
+      : <p className="mt-3 text-muted-foreground">{now.ok ? `No unresolved incident affecting ${name} is published right now.` : "The feed could not be read a moment ago, so open incidents are unknown."}</p>}
+  </section>;
+}
+
+function Components({ name, now, official }: { name: string; now: PageNow; official: string }) {
+  return <section className="mt-12"><h2 id="components" className="scroll-mt-20 text-2xl font-bold tracking-tight">Parts {name} reports on</h2>
+    <ul data-provider className="mt-4 grid gap-x-8 rounded-xl border border-border px-4 py-2 text-sm sm:grid-cols-2">{now.components.map((c, i) => <li key={i} className="flex items-center justify-between gap-3 py-1.5"><span className="min-w-0 break-words">{c.name}</span><State level={c.level} /></li>)}</ul>
+    {now.componentTotal > now.components.length && <p className="mt-3 text-sm text-muted-foreground">{now.components.length} of {now.componentTotal} parts, problems first. The full list is on the <a href={official} target="_blank" rel="noreferrer" className="text-primary underline underline-offset-4">official page</a>.</p>}
+  </section>;
+}
+
+function FirstChecks({ page, official, label }: { page: StatusPageDef; official: string; label: string }) {
+  return <section className="mt-12"><h2 className="text-2xl font-bold tracking-tight">What to check first</h2>
+    <ul className="mt-4 list-disc space-y-2 pl-5 leading-relaxed text-muted-foreground"><li>{page.svc.tip}</li><li>Open the <a href={official} target="_blank" rel="noreferrer" className="text-primary underline underline-offset-4">{label} status page</a> for the full text of every incident.</li><li>If the page says all is well and it still fails for you, read <a href="/guides/whose-fault-error-codes" className="text-primary underline underline-offset-4">what error codes say about whose fault it is</a>.</li></ul>
+  </section>;
+}
+
+function Tile({ label, value }: { label: string; value: string }) {
+  return <div className="rounded-xl border border-border p-4"><dt className="font-mono text-[11px] uppercase text-muted-foreground">{label}</dt><dd className="mt-1 text-lg font-semibold">{value}</dd></div>;
+}
+
+function History({ name, label, hist, retired }: { name: string; label: string; hist: PageHistory; retired?: string | undefined }) {
+  const st = hist.stats;
+  return <section className="mt-12" aria-labelledby="latest"><h2 id="latest" className="scroll-mt-20 text-2xl font-bold tracking-tight">{retired ? "Last entries of the old feed" : "Newest entries in the feed"}</h2>
+    {!hist.ok ? <p className="mt-3 text-muted-foreground">{label}&apos;s incident history could not be read a moment ago.</p>
+      : !st.total ? <p className="mt-3 text-muted-foreground">None of the {hist.feedSize} newest incidents in {label}&apos;s feed names {name}.</p>
+      : <>
+        {retired ? <p className="mt-2 text-sm text-muted-foreground">{label} stopped writing here in {retired}. The list says nothing about today.</p> : <><p className="mt-2 text-sm text-muted-foreground">Counted live from {label}&apos;s feed, which reaches back to {day(st.since)}.{hist.unscoped ? ` The feed does not name the affected product, so these entries cover all of ${label}.` : ""}{st.exact90 ? "" : " A plus sign means the feed ends before the period does."}</p>
+        <dl className="mt-4 grid grid-cols-2 gap-3 md:grid-cols-4">
+          <Tile label="Last incident" value={day(st.lastAt)} /><Tile label="Past 30 days" value={`${st.last30}${st.exact30 ? "" : "+"}`} />
+          <Tile label="Past 90 days" value={`${st.last90}${st.exact90 ? "" : "+"}`} /><Tile label="Median fix time" value={st.medianMinutes !== undefined ? fmtDuration(st.medianMinutes) : "—"} />
+        </dl></>}
+        <ul className="mt-4 divide-y divide-border rounded-xl border border-border text-sm">{hist.rows.map((i) => <li key={i.id}><a href={i.link} target="_blank" rel="noreferrer" className="grid min-h-11 gap-x-4 gap-y-1 p-3 hover:bg-accent/40 sm:grid-cols-[6.5rem_1fr_auto]"><span className="font-mono text-xs text-muted-foreground sm:pt-0.5">{day(i.startedAt)}</span><span data-provider className="min-w-0 break-words">{i.name}</span><span className="font-mono text-xs text-muted-foreground sm:pt-0.5">{i.impact} · {i.minutes !== undefined ? fmtDuration(i.minutes) : i.open ? "open" : "—"}</span></a></li>)}</ul>
+      </>}
+  </section>;
 }

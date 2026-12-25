@@ -1,7 +1,8 @@
 export type Category = "AI" | "Developer" | "Design" | "Work" | "Commerce" | "Consumer";
 export interface Service { id: string; name: string; category: Category; mark: string; source: string; components?: string[]; note: string; tip: string; }
 
-export const SOURCES: Record<string, { url: string; page: string; label: string }> = {
+/** retired: the provider gave up this status page while the old feed still says "all is well"; the month of its last entry. */
+export const SOURCES: Record<string, { url: string; page: string; label: string; retired?: string }> = {
   openai: { label: "OpenAI", url: "https://status.openai.com/api/v2/summary.json", page: "https://status.openai.com/" },
   claude: { label: "Anthropic", url: "https://status.claude.com/api/v2/summary.json", page: "https://status.claude.com/" },
   cloudflare: { label: "Cloudflare", url: "https://www.cloudflarestatus.com/api/v2/summary.json", page: "https://www.cloudflarestatus.com/" },
@@ -69,7 +70,7 @@ export const SOURCES: Record<string, { url: string; page: string; label: string 
   klaviyo: {"label": "Klaviyo", "url": "https://status.klaviyo.com/api/v2/summary.json", "page": "https://status.klaviyo.com/"} ,
   coinbase: {"label": "Coinbase", "url": "https://status.coinbase.com/api/v2/summary.json", "page": "https://status.coinbase.com/"} ,
   kraken: {"label": "Kraken", "url": "https://status.kraken.com/api/v2/summary.json", "page": "https://status.kraken.com/"} ,
-  robinhood: {"label": "Robinhood", "url": "https://status.robinhood.com/api/v2/summary.json", "page": "https://status.robinhood.com/"} ,
+  robinhood: {"label": "Robinhood", "url": "https://status.robinhood.com/api/v2/summary.json", "page": "https://status.robinhood.com/", "retired": "April 2022"} ,
   square: {"label": "Square", "url": "https://www.issquareup.com/api/v2/summary.json", "page": "https://www.issquareup.com/"} ,
   squarespace: {"label": "Squarespace", "url": "https://status.squarespace.com/api/v2/summary.json", "page": "https://status.squarespace.com/"} ,
   bigcommerce: {"label": "BigCommerce", "url": "https://status.bigcommerce.com/api/v2/summary.json", "page": "https://status.bigcommerce.com/"} ,
@@ -116,11 +117,11 @@ export const SOURCES: Record<string, { url: string; page: string; label: string 
   mixpanel: {"label": "Mixpanel", "url": "https://status.mixpanel.com/api/v2/summary.json", "page": "https://status.mixpanel.com/"} ,
 };
 
-export const FEED_FORMAT = "Statuspage JSON · /api/v2/summary.json";
+export const FEED_FORMAT = "Public status JSON · /api/v2/summary.json";
 
 export const SERVICES: Service[] = [
   { id: "openai-api", name: "OpenAI API", category: "AI", mark: "OA", source: "openai", components: ["Chat Completions","Responses","Agents","Fine-tuning","Embeddings","Images","Batch","Audio","Moderations","Realtime","Files"], note: "Model endpoints and developer workflows", tip: "Check which endpoint and model returned the error. Compare status codes and request IDs before retrying." },
-  { id: "chatgpt", name: "ChatGPT", category: "AI", mark: "CG", source: "openai", components: ["Conversations","GPTs","Voice mode","Deep Research","Image Generation","Search","File uploads"], note: "Conversations, files, search and features", tip: "Check whether the problem affects one conversation, one device, or the whole app. Avoid re-sending delayed requests." },
+  { id: "chatgpt", name: "ChatGPT", category: "AI", mark: "CG", source: "openai", components: ["Conversations","Voice mode","Deep Research","Image Generation","Search","File uploads"], note: "Conversations, files, search and features", tip: "Check whether the problem affects one conversation, one device, or the whole app. Avoid re-sending delayed requests." },
   { id: "claude-api", name: "Claude API", category: "AI", mark: "CL", source: "claude", components: ["Claude API (api.anthropic.com)"], note: "Claude model calls via api.anthropic.com", tip: "Record the HTTP status and request ID. Use exponential backoff for 429 and 529 responses." },
   { id: "claude-ai", name: "Claude.ai", category: "AI", mark: "CA", source: "claude", components: ["claude.ai"], note: "Claude web application", tip: "Try an existing and a new conversation separately. Extensions and workspace permissions can interfere." },
   { id: "claude-code", name: "Claude Code", category: "AI", mark: "CC", source: "claude", components: ["Claude Code"], note: "Anthropic coding agent", tip: "Capture the CLI error. Check local auth, account limits and network independently of platform health." },
@@ -255,7 +256,7 @@ export const SERVICES: Service[] = [
   {"id": "opsgenie", "name": "Opsgenie", "category": "Developer", "mark": "OG", "source": "opsgenie", "note": "On-call alerting, notifications and schedules", "tip": "If alerts are not arriving, check the notification channel component (SMS, voice, push, email) that you rely on."},
   {"id": "workos", "name": "WorkOS", "category": "Developer", "mark": "WO", "source": "workos", "note": "Enterprise SSO, directory sync and user management APIs", "tip": "SSO failures can come from the customer's identity provider: check its status as well as WorkOS."},
   {"id": "snyk", "name": "Snyk", "category": "Developer", "mark": "SN", "source": "snyk", "note": "Security scanning: CLI, IDE, SCM integrations and the web app", "tip": "If CLI scans fail, retry with --debug to see whether the API or your network proxy is the cause."},
-  {"id": "sendgrid", "name": "SendGrid", "category": "Developer", "mark": "SG", "source": "sendgrid", "note": "Email API, SMTP relay, delivery and event webhooks", "tip": "Delayed emails are not always an outage: check the Mail Sending and Event Webhook components and your activity feed."},
+  {"id": "sendgrid", "name": "SendGrid", "category": "Developer", "mark": "SG", "source": "sendgrid", "components": ["MAIL SENDING US > API v3", "MAIL SENDING US > SMTP", "MAIL SENDING EU > API v3", "MAIL SENDING EU > SMTP", "WEBHOOKS US > Event Webhooks", "WEBHOOKS EU > Event Webhooks", "WEBHOOKS US > Parse API", "WEBHOOKS EU > Parse API", "MARKETING CAMPAIGNS US", "MARKETING CAMPAIGNS EU", "EMAIL ACTIVITY US", "EMAIL ACTIVITY EU"], "note": "Email API, SMTP relay, delivery and event webhooks", "tip": "Delayed emails are not always an outage: check the Mail Sending and Event Webhook components and your activity feed."},
   {"id": "pusher", "name": "Pusher", "category": "Developer", "mark": "PU", "source": "pusher", "note": "Realtime Channels and Beams push notifications", "tip": "Check the cluster your app uses (for example mt1 or eu) in the component list."},
   {"id": "ably", "name": "Ably", "category": "Developer", "mark": "AB", "source": "ably", "note": "Realtime messaging: pub/sub, presence and push", "tip": "Ably fails over between regions automatically; check whether only one region is affected."},
   {"id": "mixpanel", "name": "Mixpanel", "category": "Developer", "mark": "MX", "source": "mixpanel", "note": "Product analytics: event ingestion, reports and exports", "tip": "Events may arrive late during ingestion delays and appear later without being lost; check the ingestion component first."}

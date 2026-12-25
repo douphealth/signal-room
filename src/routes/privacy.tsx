@@ -1,26 +1,28 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { SEO } from "@/seo.config";
 import { MonetizePrivacy } from "@/components/MonetizePrivacy";
+import { SiteFooter, SiteHeader } from "@/components/SiteChrome";
 
-const UPDATED = "2026-11-18";
+const UPDATED = "2026-12-25";
 
 export const Route = createFileRoute("/privacy")({
   head: () => ({ meta: [
     { title: `Privacy policy | ${SEO.name}` },
-    { name: "description", content: `How ${SEO.name} handles data: no accounts, no analytics cookies, and clearly labelled partner links.` },
+    { name: "description", content: `How ${SEO.name} handles data: no accounts, no analytics cookies of our own, what stays in your browser, and how Google uses cookies for ads.` },
   ] }),
   component: PrivacyPage,
 });
 
 function PrivacyPage() {
   return (
-    <main className="mx-auto max-w-3xl px-5 py-16">
-      <a href="/" className="text-sm text-muted-foreground hover:text-foreground">← Signalroom status board</a>
-      <h1 className="mt-6 text-4xl font-bold tracking-tight">Privacy policy</h1>
+    <>
+    <SiteHeader />
+    <main className="mx-auto max-w-3xl px-5 pt-10">
+      <h1 className="text-4xl font-bold tracking-tight">Privacy policy</h1>
       <p className="mt-3 text-sm text-muted-foreground">Last updated {UPDATED}</p>
       <section className="mt-8">
         <h2 className="text-xl font-semibold">What we collect</h2>
-        <p className="mt-2 text-muted-foreground">{SEO.name} has no accounts and never asks for your name, email or payment details. We do not use analytics or tracking cookies.</p>
+        <p className="mt-2 text-muted-foreground">{SEO.name} has no accounts and never asks for your name, email or payment details. We set no analytics or tracking cookies of our own; for the cookies of advertising see below.</p>
       </section>
       <section className="mt-8">
         <h2 className="text-xl font-semibold">Stored in your browser</h2>
@@ -36,5 +38,7 @@ function PrivacyPage() {
         <p className="mt-2 text-muted-foreground">We update this page whenever the data practices above change, and the date at the top shows the latest version.</p>
       </section>
     </main>
+    <SiteFooter />
+    </>
   );
 }
