@@ -1,11 +1,14 @@
 // Edge SEO layer (runs in src/server.ts around the TanStack Start handler).
 // - 301s the production *.pages.dev host to the canonical domain (duplicate-content fix)
 // - 301s trailing-slash URLs to the slash-less canonical form
+// - 301s the old address of a product that now stands on its company's page (lib/pages.ts), always in one hop
+// - Adds the AdSense script only to pages with their own text (adsAllowed in lib/pages.ts)
 // - Ensures every indexable HTML page has a self-referencing canonical + og:url on the canonical host
 // - Adds a site-wide JSON-LD graph (Organization, WebSite, WebPage, BreadcrumbList) when missing
 // - Removes leftover Lovable template meta (author / twitter:site)
 // Site-specific values live in src/seo.config.ts.
 import { SEO } from "../seo.config";
+import { adsAllowed, joinedRedirect } from "./pages";
 
 type Rewriter = {
   on(selector: string, handlers: Record<string, (x: never) => void>): Rewriter;
@@ -34,6 +37,13 @@ export function seoPreflight(request: Request): Response | null {
   if (ADSENSE && url.pathname === "/ads.txt") {
     return new Response(`google.com, ${ADSENSE.replace(/^ca-/, "")}, DIRECT, f08c47fec0942fa0
 `, { headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "public, max-age=3600" } });
+  }
+  // The new address carries a #part; Response.redirect keeps it, and the visitor's own query stays in front of it.
+  const old = /^\/status\/([a-z0-9-]+)\/*$/i.exec(url.pathname);
+  const joined = old ? joinedRedirect(old[1]!.toLowerCase()) : null;
+  if (joined) {
+    const [path, part] = joined.split("#");
+    return new Response(null, { status: 301, headers: { location: `${ORIGIN}${path}${url.search}${part ? `#${part}` : ""}`, "cache-control": "public, max-age=3600" } });
   }
   const redirectHosts = [SEO.pagesDevHost, `www.${CANON_HOST}`].filter(Boolean) as string[];
   if (redirectHosts.includes(host)) {
@@ -116,7 +126,7 @@ export function seoRewrite(request: Request, response: Response): Response {
           if (!s.twCard) html += `<meta name="twitter:card" content="summary_large_image"/>`;
         }
         if (!s.robots) html += `<meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1"/>`;
-        if (ADSENSE) html += `<script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=${ADSENSE}" crossorigin="anonymous"></script>`;
+        if (ADSENSE && adsAllowed(canonicalPath(url.pathname))) html += `<script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=${ADSENSE}" crossorigin="anonymous"></script>`;
         if (html) end.before(html, { html: true });
       });
     } })

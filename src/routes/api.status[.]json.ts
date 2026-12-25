@@ -5,7 +5,7 @@ import { boardReadings } from "@/lib/status.functions";
 // One JSON document with every official feed Signalroom polls, for the /monitor workspace
 // (its "worker endpoint"): one cached request per visitor instead of ~70 browser fetches.
 // Keyed by Signalroom source id AND by the feed's summary.json URL, so other dashboards can match either.
-type Status = "operational" | "degraded" | "outage" | "maintenance";
+type Status = "operational" | "degraded" | "outage" | "maintenance" | "unknown";
 
 const overall = (indicator?: string): Status =>
   indicator === "minor" ? "degraded" : indicator === "major" || indicator === "critical" ? "outage" : indicator === "maintenance" ? "maintenance" : "operational";
@@ -20,10 +20,12 @@ export const Route = createFileRoute("/api/status.json")({
         const readings = await boardReadings();
         const services: Record<string, unknown> = {};
         for (const [id, r] of Object.entries(readings)) {
-          if (!r.ok) continue; // no fresh reading: clients fall back to the official page
+          // No fresh reading: clients fall back to the official page. A retired page is named as unknown, as its old feed would mislead them.
+          const retired = SOURCES[id]?.retired;
+          if (!r.ok && !retired) continue;
           const item = {
-            status: overall(r.indicator),
-            description: r.description ?? "",
+            status: retired ? ("unknown" as const) : overall(r.indicator),
+            description: retired ? `Status page retired, last entry in ${retired}` : (r.description ?? ""),
             checkedAt: r.fetchedAt,
             components: r.components.slice(0, 8).map((c) => ({ name: c.name.split(" > ").pop() ?? c.name, status: component(c.status) })),
             incidents: r.incidents.slice(0, 5).map((i) => ({ name: i.name, status: i.status, impact: i.impact, shortlink: i.link })),

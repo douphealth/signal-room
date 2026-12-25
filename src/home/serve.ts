@@ -4,7 +4,7 @@
 // of the site for both visitors and search engines.
 import raw from "./home.html?raw";
 import { SEO, seoPages } from "@/seo.config";
-import { STATUS_PAGES } from "@/lib/status-pages";
+import { PAGES } from "@/lib/pages";
 
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
@@ -51,7 +51,7 @@ let page: string | undefined;
 export function homePage(): string {
   if (!page) {
     // Lets the design link each service to its "Is X down?" page.
-    const ids = `<script>window.SR_STATUS_PAGES=${JSON.stringify(STATUS_PAGES.map((p) => p.id))};</script>`;
+    const ids = `<script>window.SR_STATUS_PAGES=${JSON.stringify(PAGES.map((p) => p.slug))};</script>`;
     const block = exploreBlock();
     // Before the design's own footer if it has one, otherwise at the end of the body.
     const withIds = raw.replace("</head>", `${ids}\n</head>`);

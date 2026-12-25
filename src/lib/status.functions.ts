@@ -1,6 +1,8 @@
 import { createServerFn } from "@tanstack/react-start";
 import { setResponseHeader } from "@tanstack/react-start/server";
 import { SOURCES, LEVEL_RANK, componentLevel, incidentUrl, parseMaintenanceWindow, type Reading, type Incident, type PastIncident } from "./services";
+import { boardView, pageHistory, pageNow } from "./board";
+import { pageFor, serviceById } from "./pages";
 
 let cache: { at: number; data: Record<string, Reading> } | null = null;
 let readingSince = 0;
@@ -114,9 +116,18 @@ function slice(part: number, of: number): [string, (typeof SOURCES)[string]][] {
   return Object.entries(SOURCES).filter((_, i) => i % of === part);
 }
 
+/** Readings by source. The feed of a retired status page says "operational" for ever, so it counts as no reading. */
+export function bySource(entries: (readonly [string, Reading])[]): Record<string, Reading> {
+  return Object.fromEntries(entries.map(([key, r]) => {
+    if (!SOURCES[key]?.retired) return [key, r];
+    const { fetchedAt, lastAttemptAt = fetchedAt, httpStatus, ms } = r;
+    return [key, { ok: false, fetchedAt, lastAttemptAt, components: [], incidents: [], maintenances: [], ...(httpStatus == null ? {} : { httpStatus }), ...(ms == null ? {} : { ms }) }];
+  }));
+}
+
 /** Readings for one slice of the feeds (served by /api/feeds.json). */
 export async function feedSlice(part: number, of: number): Promise<Record<string, Reading>> {
-  return Object.fromEntries(await readFeeds(slice(part, of))) as Record<string, Reading>;
+  return bySource(await readFeeds(slice(part, of)));
 }
 
 async function loadReadings(): Promise<Record<string, Reading>> {
@@ -137,7 +148,7 @@ async function loadReadings(): Promise<Record<string, Reading>> {
     const at = new Date().toISOString();
     for (const [key] of missing.slice(DIRECT_BUDGET)) entries.push([key, { ok: false, fetchedAt: at, components: [], incidents: [], maintenances: [], error: "Not read this cycle" }]);
   }
-  const data = Object.fromEntries(entries) as Record<string, Reading>;
+  const data = bySource(entries);
   // Keep the last good reading (clearly flagged) if a feed blips instead of blanking its services.
   if (cache) {
     for (const key of Object.keys(data)) {
@@ -178,23 +189,37 @@ export const getReadings = createServerFn({ method: "GET" }).handler(async () =>
   return boardReadings();
 });
 
+/** The light board: the state of every service, but only the newest incidents. This is what the home page carries. */
+export const getBoard = createServerFn({ method: "GET" }).handler(async () => {
+  setResponseHeader("Cache-Control", "public, max-age=30, stale-while-revalidate=120");
+  return boardView(await boardReadings());
+});
+
 const one = new Map<string, { at: number; data: Reading }>();
-/** Single-provider reading for /status/<slug> pages; reuses the board cache when fresh. */
-export const getSourceReading = createServerFn({ method: "GET" })
-  .inputValidator((d: { source: string }) => {
-    if (!d || typeof d.source !== "string" || !Object.hasOwn(SOURCES, d.source)) throw new Error("Unknown source");
-    return d;
-  })
-  .handler(async ({ data }) => {
-    setResponseHeader("Cache-Control", "public, max-age=30, stale-while-revalidate=120");
-    if (cache && Date.now() - cache.at < 45_000 && cache.data[data.source]) return cache.data[data.source]!;
-    const hit = one.get(data.source);
-    if (hit && Date.now() - hit.at < 45_000) return hit.data;
-    const r = await fetchOne(SOURCES[data.source]!);
-    const reading: Reading = !r.ok && hit?.data.ok ? { ...hit.data, stale: true, lastAttemptAt: r.lastAttemptAt ?? r.fetchedAt } : r;
-    one.set(data.source, { at: Date.now(), data: reading });
-    return reading;
-  });
+/** One provider's reading; reuses the board cache when it is fresh, and the last good reading when a feed blips. */
+async function readSource(source: string): Promise<Reading> {
+  if (cache && Date.now() - cache.at < 45_000 && cache.data[source]) return cache.data[source]!;
+  const hit = one.get(source);
+  if (hit && Date.now() - hit.at < 45_000) return hit.data;
+  const r = await fetchOne(SOURCES[source]!);
+  const reading: Reading = !r.ok && hit?.data.ok ? { ...hit.data, stale: true, lastAttemptAt: r.lastAttemptAt ?? r.fetchedAt } : r;
+  one.set(source, { at: Date.now(), data: reading });
+  return reading;
+}
+
+const checkSlug = (d: { slug: string }) => {
+  if (!d || typeof d.slug !== "string" || !pageFor(d.slug)) throw new Error("Unknown page");
+  return d;
+};
+
+/** Live state for one /status page, cut down to what the page shows. */
+export const getPageNow = createServerFn({ method: "GET" }).inputValidator(checkSlug).handler(async ({ data }) => {
+  setResponseHeader("Cache-Control", "public, max-age=30, stale-while-revalidate=120");
+  const page = pageFor(data.slug)!;
+  const sources = [...new Set([page.svc.source, ...page.parts.map((p) => serviceById(p.id)!.source)])];
+  const readings = new Map(await Promise.all(sources.map(async (s) => [s, await readSource(s)] as const)));
+  return pageNow(page, (s) => readings.get(s));
+});
 
 /** Provider incident history: Statuspage's last 25–50 incidents, resolved ones included. */
 export function pastIncident(i: any, page: string, groups: Map<string, string>): PastIncident {
@@ -212,25 +237,33 @@ export function pastIncident(i: any, page: string, groups: Map<string, string>):
   };
   const resolved = i.resolved_at ?? resolvedUpdate?.created_at ?? (done ? i.updated_at : undefined);
   if (resolved) out.resolvedAt = String(resolved);
+  // Old messages carried into a new status page all bear the day of the move. When the end lies more than a week
+  // before that "start", the times of the messages themselves are used.
+  const end = Date.parse(out.resolvedAt ?? "");
+  if (Date.parse(out.startedAt) - end > 7 * 86_400_000) {
+    const first = Math.min(...updates.map((u) => Date.parse(u?.display_at ?? u?.created_at ?? "")).filter((t) => t <= end));
+    if (Number.isFinite(first)) out.startedAt = new Date(first).toISOString();
+  }
   return out;
 }
 
 const history = new Map<string, { at: number; data: { ok: boolean; fetchedAt: string; items: PastIncident[] } }>();
-export const getSourceHistory = createServerFn({ method: "GET" })
-  .inputValidator((d: { source: string }) => {
-    if (!d || typeof d.source !== "string" || !Object.hasOwn(SOURCES, d.source)) throw new Error("Unknown source");
-    return d;
-  })
-  .handler(async ({ data }) => {
-    setResponseHeader("Cache-Control", "public, max-age=600, stale-while-revalidate=3600");
-    const hit = history.get(data.source);
-    if (hit && Date.now() - hit.at < 600_000) return hit.data;
-    const src = SOURCES[data.source]!;
-    const get = (u: string) => fetch(u, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(8000) }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
-    const [list, summary]: any[] = await Promise.all([get(src.url.replace(/summary\.json$/, "incidents.json")), get(src.url)]);
-    if (!list || !Array.isArray(list.incidents)) return hit?.data ?? { ok: false, fetchedAt: new Date().toISOString(), items: [] };
-    const groups = groupNames(summary?.components);
-    const result = { ok: true, fetchedAt: new Date().toISOString(), items: list.incidents.slice(0, 50).map((i: any) => pastIncident(i, src.page, groups)) };
-    history.set(data.source, { at: Date.now(), data: result });
-    return result;
-  });
+async function readHistory(source: string): Promise<{ ok: boolean; fetchedAt: string; items: PastIncident[] }> {
+  const hit = history.get(source);
+  if (hit && Date.now() - hit.at < 600_000) return hit.data;
+  const src = SOURCES[source]!;
+  const get = (u: string) => fetch(u, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(8000) }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+  const [list, summary]: any[] = await Promise.all([get(src.url.replace(/summary\.json$/, "incidents.json")), get(src.url)]);
+  if (!list || !Array.isArray(list.incidents)) return hit?.data ?? { ok: false, fetchedAt: new Date().toISOString(), items: [] };
+  const groups = groupNames(summary?.components);
+  const result = { ok: true, fetchedAt: new Date().toISOString(), items: list.incidents.slice(0, 50).map((i: any) => pastIncident(i, src.page, groups)) };
+  history.set(source, { at: Date.now(), data: result });
+  return result;
+}
+
+/** Published incident history for one /status page: the counts and the newest entries. */
+export const getPageHistory = createServerFn({ method: "GET" }).inputValidator(checkSlug).handler(async ({ data }) => {
+  setResponseHeader("Cache-Control", "public, max-age=600, stale-while-revalidate=3600");
+  const page = pageFor(data.slug)!;
+  return pageHistory(page.svc, await readHistory(page.svc.source), page.kind === "guide" ? 8 : 5);
+});

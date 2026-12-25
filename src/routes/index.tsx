@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { queryOptions, useSuspenseQuery } from "@tanstack/react-query";
+import { queryOptions, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Command } from "cmdk";
 import {
@@ -16,17 +16,25 @@ import {
   siMailgun, siCloudinary, siWebflow, siZapier, siMongodb, siReddit, siReplit,
 } from "simple-icons";
 import { toast } from "sonner";
-import { getReadings } from "@/lib/status.functions";
-import { Link } from "@tanstack/react-router";
-import { STATUS_PAGES } from "@/lib/status-pages";
+import { getBoard, getReadings } from "@/lib/status.functions";
+import { LETTER_LEVEL, allGroups, allIncidents, brief, type BoardGroup } from "@/lib/board";
+import { PAGES, statusPath } from "@/lib/pages";
+import { GUIDES } from "@/lib/guides";
+import { FooterLinks } from "@/components/SiteChrome";
 import {
   SERVICES, SOURCES, LEVEL_LABEL, LEVEL_RANK, FEED_FORMAT, componentLevel,
-  serviceLevel, relevantIncidents, groupMaintenances, displayAffected, type Level, type Category,
+  serviceLevel, relevantIncidents, displayAffected, type Level, type Category,
   type Service, type Reading, type SourceIncident,
 } from "@/lib/services";
 
 const REFRESH = 60_000;
-const readingsQuery = queryOptions({ queryKey: ["readings"], queryFn: () => getReadings(), refetchInterval: REFRESH, staleTime: 30_000 });
+// The page carries the light board: every service, but only the newest incidents. The full readings (all components,
+// all incidents, all feeds) are loaded when somebody opens a service, a full list, the feed table or an export.
+const boardQuery = queryOptions({ queryKey: ["board"], queryFn: () => getBoard(), refetchInterval: REFRESH, staleTime: 30_000 });
+const readingsQuery = queryOptions({ queryKey: ["readings"], queryFn: () => getReadings(), staleTime: 30_000 });
+/** Cards in the first HTML; the rest follows as soon as the page is interactive. Every service is also linked below. */
+const FIRST_CARDS = 24;
+const BY_ID = new Map(SERVICES.map((service) => [service.id, service]));
 
 export const Route = createFileRoute("/")({
   head: () => ({
@@ -39,7 +47,9 @@ export const Route = createFileRoute("/")({
       { name: "twitter:card", content: "summary_large_image" },
     ],
   }),
-  loader: ({ context }) => context.queryClient.ensureQueryData(readingsQuery),
+  loader: () => getBoard(),
+  // The readings are in the page already and useQuery renews them; a failed reload must never replace the page.
+  staleTime: Infinity,
   component: Index,
 });
 
@@ -131,7 +141,14 @@ function slackMessage(incident: SourceIncident) {
 }
 
 function Index() {
-  const { data: readings, dataUpdatedAt, refetch, isFetching } = useSuspenseQuery(readingsQuery);
+  const initial = Route.useLoaderData();
+  const queryClient = useQueryClient();
+  const { data: board, dataUpdatedAt, refetch, isFetching: fetching } = useQuery({ ...boardQuery, initialData: initial, initialDataUpdatedAt: Date.parse(initial.at) || 0 });
+  const [wantFull, setWantFull] = useState(false);
+  const { data: readings, isError: fullFailed } = useQuery({ ...readingsQuery, enabled: wantFull, refetchInterval: wantFull ? REFRESH : false });
+  const [allOpen, setAllOpen] = useState(false);
+  const [allWork, setAllWork] = useState(false);
+  const [feedTable, setFeedTable] = useState(false);
   const [cat, setCat] = useState<(typeof CATS)[number]>("All");
   const [onlyIssues, setOnlyIssues] = useState(false);
   const [onlyWatch, setOnlyWatch] = useState(false);
@@ -143,10 +160,12 @@ function Index() {
   const [now, setNow] = useState(0);
   const [notify, setNotify] = useState(false);
   const prevLevels = useRef<Record<string, Level>>({});
-  const initialClock = Math.max(0, ...Object.values(readings).map((reading) => Date.parse(reading.fetchedAt)));
+  const initialClock = Date.parse(initial.at) || 0;
   const clock = now || initialClock;
   const refreshClock = now ? dataUpdatedAt : initialClock;
   const hydrated = now > 0;
+  // The first render in the browser must say the same as the server did.
+  const isFetching = hydrated && fetching;
 
   useEffect(() => {
     try {
@@ -158,6 +177,8 @@ function Index() {
     } catch { /* Keep an empty watchlist when storage or a shared URL is malformed. */ }
     setWatchReady(true);
     setNow(Date.now());
+    // The rest of the cards now moves everything below them: bring a visitor who came for #incidents back to it.
+    if (window.location.hash.length > 1) window.requestAnimationFrame(() => window.requestAnimationFrame(() => document.getElementById(window.location.hash.slice(1))?.scrollIntoView()));
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, []);
@@ -177,6 +198,7 @@ function Index() {
     localStorage.setItem("sr-view", view);
   }, [view, watchReady]);
 
+  const openService = (service: Service) => { setWantFull(true); setOpen(service); };
   const toggleWatch = (id: string) => setWatch((current) => current.includes(id) ? current.filter((item) => item !== id) : [...current, id]);
 
   useEffect(() => {
@@ -207,7 +229,7 @@ function Index() {
     return () => { document.body.style.overflow = previous; };
   }, [open]);
 
-  const rows = useMemo(() => SERVICES.map((service) => ({ s: service, ...serviceLevel(service, readings[service.source]) })), [readings]);
+  const rows = useMemo(() => board.rows.flatMap((row) => { const s = BY_ID.get(row.id); return s ? [{ ...row, s }] : []; }), [board]);
   const counts = useMemo(() => {
     const result: Record<Level, number> = { operational: 0, degraded: 0, partial: 0, major: 0, maintenance: 0, unknown: 0 };
     rows.forEach((row) => result[row.level]++);
@@ -217,11 +239,15 @@ function Index() {
     .filter((row) => (cat === "All" || row.s.category === cat) && (!onlyIssues || (row.level !== "operational" && row.level !== "unknown")) && (!onlyWatch || watch.includes(row.s.id)))
     .sort((a, b) => LEVEL_RANK[b.level] - LEVEL_RANK[a.level] || +watch.includes(b.s.id) - +watch.includes(a.s.id) || a.s.name.localeCompare(b.s.name));
 
-  const incidents = useMemo(() => Object.entries(readings).flatMap(([key, reading]) => reading.incidents.map((item) => ({ ...item, src: SOURCES[key]!.label }))).sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)), [readings]);
-  const maintenanceGroups = useMemo(() => {
-    const list = Object.entries(readings).flatMap(([key, reading]) => reading.maintenances.map((item) => ({ ...item, src: SOURCES[key]!.label })));
-    return groupMaintenances(list).sort((a, b) => Date.parse(a.items[0]?.startsAt ?? a.day) - Date.parse(b.items[0]?.startsAt ?? b.day));
-  }, [readings]);
+  const shown = hydrated ? filtered : filtered.slice(0, FIRST_CARDS);
+
+  const incidents = useMemo(() => allOpen && readings ? allIncidents(readings).map((item) => brief(item)) : board.incidents, [allOpen, readings, board]);
+  const fullGroups = useMemo(() => readings ? allGroups(readings) : undefined, [readings]);
+  const maintenanceGroups: BoardGroup[] = useMemo(() => {
+    if (!fullGroups) return board.groups;
+    const list = fullGroups.map((group) => ({ key: group.key, src: group.src, day: group.day, count: group.items.length, items: group.items.map((item) => brief(item)) }));
+    return allWork ? list : list.slice(0, Math.max(1, board.groups.length));
+  }, [fullGroups, allWork, board]);
 
   const issues = total0(rows);
   useEffect(() => { document.title = issues ? `(${issues}) Signalroom — ${issues} service${issues > 1 ? "s" : ""} affected` : "Signalroom — all signals clear"; }, [issues]);
@@ -241,8 +267,8 @@ function Index() {
   const pct = Math.round((healthy / total) * 100);
   const worst = rows.reduce<Level>((current, row) => (LEVEL_RANK[row.level] > LEVEL_RANK[current] && row.level !== "unknown" ? row.level : current), "operational");
   const progress = Math.min(1, Math.max(0, (clock - refreshClock) / REFRESH));
-  const sourcesCurrent = Object.values(readings).filter((reading) => reading.ok && !reading.stale).length;
-  const staleCount = Object.values(readings).filter((reading) => reading.stale).length;
+  const { sourcesCurrent, staleCount } = board;
+  const loadAll = () => queryClient.fetchQuery(readingsQuery).catch(() => { toast.error("The full readings could not be loaded. Please try again."); return null; });
 
   const enableNotify = async () => {
     if (typeof Notification === "undefined") { toast.error("This browser does not support notifications."); return; }
@@ -266,10 +292,12 @@ function Index() {
     else toast.error("Could not copy the incident update.");
   };
 
-  const exportCsv = () => {
+  const exportCsv = async () => {
+    const readings = await loadAll();
+    if (!readings) return;
     const cell = (value: unknown) => `"${String(value ?? "").replaceAll('"', '""')}"`;
     const lines = [["service", "category", "status", "active_incidents", "reading", "source", "last_good_sync", "provider_updated"], ...rows.map((row) => [
-      row.s.name, row.s.category, LEVEL_LABEL[row.level], relevantIncidents(row.s, readings[row.s.source]?.incidents ?? []).length,
+      row.s.name, row.s.category, LEVEL_LABEL[serviceLevel(row.s, readings[row.s.source]).level], relevantIncidents(row.s, readings[row.s.source]?.incidents ?? []).length,
       readings[row.s.source]?.stale ? "cached" : readings[row.s.source]?.ok ? "current" : "unavailable",
       SOURCES[row.s.source]?.page, readings[row.s.source]?.fetchedAt, readings[row.s.source]?.updatedAt,
     ])];
@@ -277,14 +305,16 @@ function Index() {
     toast.success("CSV exported with status, incident counts and source timestamps.");
   };
 
-  const exportJson = () => {
+  const exportJson = async () => {
+    const readings = await loadAll();
+    if (!readings) return;
     const payload = {
       generatedAt: new Date().toISOString(),
-      methodology: "Official provider Statuspage summary feeds; no synthetic uptime claims.",
+      methodology: "Official public status feeds of the providers; no synthetic uptime claims.",
       watchlist: watch,
-      services: rows.map((row) => ({ id: row.s.id, name: row.s.name, category: row.s.category, status: row.level, matchedComponents: row.matched, source: SOURCES[row.s.source]?.page, reading: readings[row.s.source] })),
-      incidents,
-      maintenance: maintenanceGroups.flatMap((group) => group.items),
+      services: SERVICES.map((service) => { const { level, matched } = serviceLevel(service, readings[service.source]); return { id: service.id, name: service.name, category: service.category, status: level, matchedComponents: matched, source: SOURCES[service.source]?.page, reading: readings[service.source] }; }),
+      incidents: allIncidents(readings),
+      maintenance: allGroups(readings).flatMap((group) => group.items),
     };
     saveFile(`signalroom-${new Date().toISOString().slice(0, 16)}.json`, JSON.stringify(payload, null, 2), "application/json");
     toast.success("JSON exported with full source readings and incident evidence.");
@@ -303,9 +333,10 @@ function Index() {
           </a>
           <nav className="hidden items-center gap-5 text-sm text-muted-foreground lg:flex" aria-label="Main navigation">
             <a href="#board" className="transition hover:text-foreground">Board</a>
-            <a href="#incidents" className="transition hover:text-foreground">Incidents{incidents.length ? ` (${incidents.length})` : ""}</a>
+            <a href="#incidents" className="transition hover:text-foreground">Incidents{board.incidentTotal ? ` (${board.incidentTotal})` : ""}</a>
             <a href="#maintenance" className="transition hover:text-foreground">Maintenance</a>
             <a href="#method" className="transition hover:text-foreground">Feed health</a>
+            <a href="/guides" className="transition hover:text-foreground">Guides</a>
             <a href="/monitor" className="font-medium text-foreground transition hover:text-primary">Stack monitor</a>
           </nav>
           <a href="/monitor" className="rounded-full border border-border px-3 py-1.5 text-xs font-medium text-foreground transition hover:border-primary lg:hidden">Stack monitor</a>
@@ -371,49 +402,45 @@ function Index() {
                 <button onClick={() => setView("cards")} className={`flex items-center gap-1.5 rounded-full px-3 py-1 text-xs transition ${view === "cards" ? "bg-secondary text-foreground" : "text-muted-foreground"}`} aria-pressed={view === "cards"}><LayoutGrid className="h-3.5 w-3.5" />Cards</button>
                 <button onClick={() => setView("noc")} className={`flex items-center gap-1.5 rounded-full px-3 py-1 text-xs transition ${view === "noc" ? "bg-secondary text-foreground" : "text-muted-foreground"}`} aria-pressed={view === "noc"}><List className="h-3.5 w-3.5" />NOC</button>
               </div>
-              <button onClick={exportCsv} className="flex shrink-0 items-center gap-1.5 rounded-full border border-border px-3 py-1.5 text-xs text-muted-foreground transition hover:text-foreground"><Download className="h-3.5 w-3.5" />CSV</button>
+              <button onClick={() => void exportCsv()} className="flex shrink-0 items-center gap-1.5 rounded-full border border-border px-3 py-1.5 text-xs text-muted-foreground transition hover:text-foreground"><Download className="h-3.5 w-3.5" />CSV</button>
               <button onClick={enableNotify} className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1.5 text-xs transition ${notify ? "bg-primary text-primary-foreground" : "border border-border text-muted-foreground hover:text-foreground"}`}><Bell className="h-3.5 w-3.5" />{notify ? "Alerts on" : "Alert me"}</button>
             </div>
           </div>
 
           {view === "cards" ? <div className="grid gap-3 py-6 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4">
-            {filtered.map(({ s, level, matched }, index) => {
-              const reading = readings[s.source];
-              const incident = relevantIncidents(s, reading?.incidents ?? [])[0];
+            {shown.map(({ s, level, n, strip, stale, synced, changed, top: incident }, index) => {
               return <article key={s.id} className={`rise group ${level !== "operational" && level !== "unknown" ? "border-l-4 " + (level === "major" ? "border-l-major" : level === "partial" ? "border-l-partial" : level === "maintenance" ? "border-l-maint" : "border-l-warn") : ""} relative overflow-hidden rounded-2xl border border-border bg-card p-5 transition duration-300 hover:-translate-y-1 hover:border-primary/40 hover:glow`} style={{ animationDelay: `${Math.min(index, 12) * 35}ms` }}>
                 <div className="flex items-start justify-between gap-3">
-                  <button onClick={() => setOpen(s)} className="flex min-w-0 items-center gap-3 text-left" aria-label={`Open ${s.name} details`}>
+                  <button onClick={() => openService(s)} className="flex min-w-0 items-center gap-3 text-left" aria-label={`Open ${s.name} details`}>
                     <span className="grid h-11 w-11 shrink-0 place-items-center rounded-xl border border-border bg-muted text-muted-foreground transition duration-300 group-hover:border-primary/30 group-hover:text-primary"><ServiceIcon source={s.source} /></span>
                     <span className="min-w-0"><span className="block truncate font-semibold leading-tight">{s.name}</span><span className="mt-1 block font-mono text-[10px] uppercase tracking-wider text-muted-foreground">{s.category} · {SOURCES[s.source]?.label}</span></span>
                   </button>
                   <button aria-label={`${watch.includes(s.id) ? "Remove" : "Add"} ${s.name} ${watch.includes(s.id) ? "from" : "to"} watchlist`} aria-pressed={watch.includes(s.id)} onClick={() => toggleWatch(s.id)} className={`rounded-full p-1 transition hover:scale-110 ${watch.includes(s.id) ? "text-primary" : "text-muted-foreground/40 hover:text-foreground"}`}><Star className={`h-5 w-5 ${watch.includes(s.id) ? "fill-current" : ""}`} /></button>
                 </div>
-                <button onClick={() => setOpen(s)} className="mt-4 block min-h-10 w-full text-left text-sm text-muted-foreground">
-                  {incident ? <span className={incident.impact === "none" ? "text-muted-foreground" : "text-foreground"}>{incident.impact !== "none" && <AlertTriangle className="mr-1 inline h-3.5 w-3.5 text-warn" />}{incident.impact === "none" ? "Provider update: " : ""}{incident.name}</span> : s.note}
+                <button onClick={() => openService(s)} className="mt-4 block min-h-10 w-full text-left text-sm text-muted-foreground">
+                  {incident ? <span className={incident.impact === "none" ? "text-muted-foreground" : "text-foreground"}>{incident.impact !== "none" && <AlertTriangle className="mr-1 inline h-3.5 w-3.5 text-warn" />}{incident.impact === "none" ? "Provider update: " : ""}<q data-provider="" className="before:content-none after:content-none">{incident.name}</q></span> : s.note}
                 </button>
                 <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
                   <StatusPill level={level} />
-                  {reading?.stale && <span className="rounded-full border border-warn/25 bg-warn/10 px-2 py-0.5 font-mono text-[10px] text-warn">CACHED READING</span>}
+                  {stale && <span className="rounded-full border border-warn/25 bg-warn/10 px-2 py-0.5 font-mono text-[10px] text-warn">CACHED READING</span>}
                 </div>
-                <div className="mt-4 flex gap-0.5" role="img" aria-label={`${matched.length} published components`}>{matched.slice(0, 24).map((component, componentIndex) => <span key={`${component.name}-${componentIndex}`} title={`${component.name}: ${LEVEL_LABEL[componentLevel(component.status)]}`} className={`h-1.5 flex-1 rounded-full ${DOT[componentLevel(component.status)]}`} />)}</div>
+                <div className="mt-4 flex gap-0.5" role="img" aria-label={`${n} published components`}>{[...strip].map((letter, componentIndex) => <span key={componentIndex} title={LEVEL_LABEL[LETTER_LEVEL[letter] ?? "unknown"]} className={`h-1.5 flex-1 rounded-full ${DOT[LETTER_LEVEL[letter] ?? "unknown"]}`} />)}</div>
                 <div className="mt-3 flex items-center justify-between gap-3 font-mono text-[10px] text-muted-foreground">
-                  <span>Synced {ago(reading?.fetchedAt, clock)}</span>
-                  <span className="truncate" title={reading?.updatedAt ? `Provider page last changed ${fmt(reading.updatedAt, hydrated)}` : undefined}>{incident ? `Incident ${ago(incident.updatedAt, clock)}` : `${matched.length} comp · Provider ${ago(reading?.updatedAt, clock)}`}</span>
+                  <span>Synced {ago(synced, clock)}</span>
+                  <span className="truncate" title={changed ? `Provider page last changed ${fmt(changed, hydrated)}` : undefined}>{incident ? `Incident ${ago(incident.updatedAt, clock)}` : `${n} comp · Provider ${ago(changed, clock)}`}</span>
                 </div>
               </article>;
             })}
           </div> : <div className="my-6 overflow-hidden rounded-2xl border border-border bg-card">
             <div className="hidden grid-cols-[minmax(220px,1.4fr)_100px_150px_100px_150px_40px] gap-4 border-b border-border bg-muted/40 px-4 py-2 font-mono text-[10px] uppercase tracking-wider text-muted-foreground md:grid"><span>Service</span><span>Category</span><span>Status</span><span>Parts</span><span>Last good sync</span><span /></div>
             <div className="divide-y divide-border">
-              {filtered.map(({ s, level, matched }) => {
-                const reading = readings[s.source];
-                const incident = relevantIncidents(s, reading?.incidents ?? [])[0];
+              {shown.map(({ s, level, n, stale, synced, top: incident }) => {
                 return <div key={s.id} className="grid grid-cols-[1fr_auto] items-center gap-3 px-4 py-3 transition hover:bg-accent/50 md:grid-cols-[minmax(220px,1.4fr)_100px_150px_100px_150px_40px] md:gap-4">
-                  <button onClick={() => setOpen(s)} className="flex min-w-0 items-center gap-3 text-left"><ServiceIcon source={s.source} className="h-4 w-4 shrink-0 text-muted-foreground" /><span className="min-w-0"><span className="block truncate text-sm font-medium">{s.name}</span>{incident && <span className="block truncate text-xs text-warn">{incident.name}</span>}</span></button>
+                  <button onClick={() => openService(s)} className="flex min-w-0 items-center gap-3 text-left"><ServiceIcon source={s.source} className="h-4 w-4 shrink-0 text-muted-foreground" /><span className="min-w-0"><span className="block truncate text-sm font-medium">{s.name}</span>{incident && <span data-provider="" className="block truncate text-xs text-warn">{incident.name}</span>}</span></button>
                   <span className="hidden font-mono text-[10px] uppercase text-muted-foreground md:block">{s.category}</span>
                   <span className="hidden md:block"><StatusPill level={level} /></span>
-                  <span className="hidden font-mono text-xs text-muted-foreground md:block">{matched.length} matched</span>
-                  <span className="hidden font-mono text-xs text-muted-foreground md:block">{ago(reading?.fetchedAt, clock)}{reading?.stale ? " · cached" : ""}</span>
+                  <span className="hidden font-mono text-xs text-muted-foreground md:block">{n} matched</span>
+                  <span className="hidden font-mono text-xs text-muted-foreground md:block">{ago(synced, clock)}{stale ? " · cached" : ""}</span>
                   <div className="flex items-center gap-2 md:justify-end"><span className="md:hidden"><Dot level={level} /></span><button onClick={() => toggleWatch(s.id)} aria-label={`Toggle ${s.name} watchlist`} className={watch.includes(s.id) ? "text-primary" : "text-muted-foreground/40"}><Star className={`h-4 w-4 ${watch.includes(s.id) ? "fill-current" : ""}`} /></button></div>
                 </div>;
               })}
@@ -423,21 +450,22 @@ function Index() {
         </section>
 
         <section id="incidents" className="mx-auto max-w-[90rem] scroll-mt-24 px-4 py-12 sm:px-5">
-          <div className="flex flex-wrap items-end justify-between gap-4"><div><div className="mb-2 flex items-center gap-2 font-mono text-xs uppercase tracking-[0.2em] text-warn"><AlertTriangle className="h-3.5 w-3.5" /> Provider-published evidence</div><h2 className="text-3xl font-bold tracking-tight">Active incidents</h2><p className="mt-1 text-muted-foreground">Unresolved incidents published by providers, newest first.</p></div><span className="font-mono text-xs text-muted-foreground">{incidents.length} open across {Object.keys(SOURCES).length} feeds</span></div>
+          <div className="flex flex-wrap items-end justify-between gap-4"><div><div className="mb-2 flex items-center gap-2 font-mono text-xs uppercase tracking-[0.2em] text-warn"><AlertTriangle className="h-3.5 w-3.5" /> Provider-published evidence</div><h2 className="text-3xl font-bold tracking-tight">Active incidents</h2><p className="mt-1 text-muted-foreground">Unresolved incidents published by providers, newest first.</p></div><span className="font-mono text-xs text-muted-foreground">{board.incidentTotal} open across {Object.keys(SOURCES).length} feeds</span></div>
           <div className="mt-6 divide-y divide-border overflow-hidden rounded-2xl border border-border bg-card">
             {incidents.length === 0 && <div className="flex items-center gap-3 p-6 text-muted-foreground"><Dot level="operational" />No provider is reporting an open incident right now.</div>}
             {incidents.map((incident) => <article key={`${incident.src}-${incident.id}`} className="p-5 transition hover:bg-accent/40">
               <div className="flex flex-wrap items-start gap-3">
                 <a href={incident.link} target="_blank" rel="noreferrer" className="min-w-0 flex-1 rounded-md focus-visible:outline-2 focus-visible:outline-primary">
                   <span className="flex flex-wrap items-center gap-2"><span className={`rounded-full px-2 py-0.5 font-mono text-[10px] uppercase ${incident.impact === "critical" || incident.impact === "major" ? "bg-major/20 text-[#ff7a7c]" : incident.impact === "minor" ? "bg-warn/20 text-warn" : "bg-maint/20 text-maint"}`}>{incident.impact}</span><span className="font-mono text-xs text-muted-foreground">{incident.src}</span><span className="font-mono text-[11px] text-muted-foreground">{incident.status.replaceAll("_", " ")} · updated {ago(incident.updatedAt, clock)}</span></span>
-                  <span className="mt-2 block font-medium hover:text-primary">{incident.name} <ArrowUpRight className="inline h-3.5 w-3.5" /></span>
-                  {incident.latest && <span className="mt-1.5 block max-w-5xl text-sm leading-relaxed text-muted-foreground">{incident.latest}</span>}
-                  {incident.affected.length > 0 && <span className="mt-2 flex flex-wrap gap-1">{displayAffected(incident.affected).map((part) => <span key={part} className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">{part}</span>)}</span>}
+                  <span className="mt-2 block font-medium hover:text-primary"><span data-provider="">{incident.name}</span> <ArrowUpRight className="inline h-3.5 w-3.5" /></span>
+                  {incident.latest && <span className="mt-1.5 block max-w-5xl text-sm leading-relaxed text-muted-foreground">{incident.src} writes: <q data-provider="">{incident.latest}</q></span>}
+                  {incident.affected.length > 0 && <span className="mt-2 flex flex-wrap gap-1" data-provider="">{displayAffected(incident.affected).map((part) => <span key={part} className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">{part}</span>)}</span>}
                 </a>
                 <button onClick={() => void copyIncident(incident)} className="flex shrink-0 items-center gap-2 rounded-full border border-border px-3 py-1.5 text-xs text-muted-foreground transition hover:border-primary/50 hover:text-foreground"><Copy className="h-3.5 w-3.5" />Copy for Slack</button>
               </div>
             </article>)}
           </div>
+          {board.incidentTotal > board.incidents.length && !(allOpen && readings) && <ShowAll busy={allOpen && !fullFailed} label={`Show all ${board.incidentTotal} open incidents`} onClick={() => { setWantFull(true); setAllOpen(true); }} />}
         </section>
 
         {maintenanceGroups.length > 0 && <section id="maintenance" className="mx-auto max-w-[90rem] scroll-mt-24 px-4 pb-4 sm:px-5">
@@ -445,29 +473,33 @@ function Index() {
           <h2 className="text-3xl font-bold tracking-tight">Scheduled maintenance</h2>
           <p className="mt-1 text-muted-foreground">Same-day regional notices are grouped. Times are shown in {hydrated ? Intl.DateTimeFormat().resolvedOptions().timeZone : "your local timezone"}; open a row for every exact source.</p>
           <div className="mt-6 space-y-3">
-            {maintenanceGroups.map((group) => <details key={group.key} className="group overflow-hidden rounded-2xl border border-border bg-card transition open:border-maint/40">
+            {maintenanceGroups.map((group) => <details key={group.key} onToggle={(event) => { if (event.currentTarget.open) setWantFull(true); }} className="group overflow-hidden rounded-2xl border border-border bg-card transition open:border-maint/40">
               <summary className="flex cursor-pointer list-none flex-wrap items-center gap-3 p-5 transition hover:bg-accent/40 [&::-webkit-details-marker]:hidden">
                 <span className="grid h-9 w-9 place-items-center rounded-xl bg-maint/10 text-maint"><Clock3 className="h-4 w-4" /></span>
-                <span className="min-w-0 flex-1"><span className="block font-semibold">{group.src}</span><span className="mt-0.5 block text-sm text-muted-foreground">{group.items.length} maintenance window{group.items.length === 1 ? "" : "s"} · {fmtDay(group.day)} UTC</span></span>
-                <span className="font-mono text-xs text-maint">{group.items.length === 1 ? "VIEW WINDOW" : "GROUPED REGIONS"}</span><ChevronDown className="h-4 w-4 text-muted-foreground transition group-open:rotate-180" />
+                <span className="min-w-0 flex-1"><span className="block font-semibold">{group.src}</span><span className="mt-0.5 block text-sm text-muted-foreground">{group.count} maintenance window{group.count === 1 ? "" : "s"} · {fmtDay(group.day)} UTC</span></span>
+                <span className="font-mono text-xs text-maint">{group.count === 1 ? "VIEW WINDOW" : "GROUPED REGIONS"}</span><ChevronDown className="h-4 w-4 text-muted-foreground transition group-open:rotate-180" />
               </summary>
               <div className="divide-y divide-border border-t border-border">
                 {group.items.map((maintenance) => <article key={maintenance.id} className="p-5 pl-6 sm:pl-[4.25rem]">
-                  <div className="flex flex-wrap items-start justify-between gap-3"><a href={maintenance.link} target="_blank" rel="noreferrer" className="min-w-0 flex-1 font-medium hover:text-maint">{maintenance.name} <ArrowUpRight className="inline h-3.5 w-3.5" /></a><span className="font-mono text-xs text-muted-foreground">{maintenance.startsAt && maintenance.endsAt ? `${fmt(maintenance.startsAt, hydrated)} → ${fmt(maintenance.endsAt, hydrated)}` : "Window not structured · read official notice"}</span></div>
-                  {maintenance.latest && <p className="mt-2 max-w-5xl text-sm leading-relaxed text-muted-foreground">{maintenance.latest}</p>}
+                  <div className="flex flex-wrap items-start justify-between gap-3"><a href={maintenance.link} target="_blank" rel="noreferrer" className="min-w-0 flex-1 font-medium hover:text-maint"><span data-provider="">{maintenance.name}</span> <ArrowUpRight className="inline h-3.5 w-3.5" /></a><span className="font-mono text-xs text-muted-foreground">{maintenance.startsAt && maintenance.endsAt ? `${fmt(maintenance.startsAt, hydrated)} → ${fmt(maintenance.endsAt, hydrated)}` : "Window not structured · read official notice"}</span></div>
+                  {maintenance.latest && <p className="mt-2 max-w-5xl text-sm leading-relaxed text-muted-foreground"><q data-provider="">{maintenance.latest}</q></p>}
                 </article>)}
+                {group.count > group.items.length && <p className="p-5 pl-6 text-sm text-muted-foreground sm:pl-[4.25rem]">{fullFailed ? "The other windows could not be loaded. The provider's page has them all." : `Loading ${group.count - group.items.length} more…`}</p>}
               </div>
             </details>)}
           </div>
+          {board.groupTotal > board.groups.length && !(allWork && readings) && <ShowAll busy={allWork && !fullFailed} label={`Show all ${board.groupTotal} days with maintenance`} onClick={() => { setWantFull(true); setAllWork(true); }} />}
         </section>}
 
         <section id="method" className="mx-auto max-w-[90rem] scroll-mt-24 px-4 py-12 sm:px-5">
           <div className="mb-2 flex items-center gap-2 font-mono text-xs uppercase tracking-[0.2em] text-primary"><ShieldCheck className="h-3.5 w-3.5" /> Verify the signal, not just the color</div>
           <h2 className="text-3xl font-bold tracking-tight">Method, sources & feed health</h2>
           <div className="mt-6 grid gap-3 md:grid-cols-3">
-            {[["Official feeds only", "Every reading comes from the provider's public Statuspage summary. Green means the published components are operational — not a synthetic uptime guarantee."], ["Component-level matching", "Scoped products inherit only incidents with matching published components. Ambiguous incidents stay in the global feed instead of painting every product red."], ["Private by default", "Stars stay in your browser until you copy a stack link. No account or tracking. Shared links contain service IDs only, never personal data."]].map(([title, description]) => <div key={title} className="rounded-2xl border border-border bg-card p-6"><h3 className="font-semibold">{title}</h3><p className="mt-2 text-sm leading-relaxed text-muted-foreground">{description}</p></div>)}
+            {[["Official feeds only", "Every reading comes from the provider's own public status feed. Green means the published components are operational — not a synthetic uptime guarantee."], ["Component-level matching", "Scoped products inherit only incidents with matching published components. Ambiguous incidents stay in the global feed instead of painting every product red."], ["Private by default", "Stars stay in your browser until you copy a stack link. There is no account. Shared links contain service IDs only, never personal data."]].map(([title, description]) => <div key={title} className="rounded-2xl border border-border bg-card p-6"><h3 className="font-semibold">{title}</h3><p className="mt-2 text-sm leading-relaxed text-muted-foreground">{description}</p></div>)}
           </div>
-          <div className="mt-6 overflow-hidden rounded-2xl border border-border bg-card">
+          <p className="mt-6 max-w-3xl leading-relaxed text-muted-foreground">Right now {sourcesCurrent} of {Object.keys(SOURCES).length} feeds answered in time{staleCount ? `; ${staleCount} show their last good reading` : ""}. How often the feeds are read, how a state is worked out and what this board cannot know is written down on the <a href="/method" className="text-primary underline underline-offset-4">method page</a>.</p>
+          {!(feedTable && readings) && <ShowAll busy={feedTable && !fullFailed} label={`Show the state of all ${Object.keys(SOURCES).length} feeds`} onClick={() => { setWantFull(true); setFeedTable(true); }} />}
+          {feedTable && readings && <div className="mt-6 overflow-hidden rounded-2xl border border-border bg-card">
             <div className="hidden grid-cols-[170px_1fr_150px_140px_90px] gap-4 border-b border-border bg-muted/40 px-5 py-3 font-mono text-[10px] uppercase tracking-wider text-muted-foreground md:grid"><span>Provider</span><span>Exact feed type</span><span>Last sync attempt</span><span>Last good reading</span><span>Latency</span></div>
             <div className="divide-y divide-border">
               {Object.entries(SOURCES).map(([key, source]) => {
@@ -483,22 +515,33 @@ function Index() {
               })}
             </div>
             <p className="border-t border-border px-5 py-3 text-xs leading-relaxed text-muted-foreground">HTTP status describes Signalroom’s feed fetch, not the provider’s product health. A cached reading always keeps its last successful sync time and is labeled wherever it appears.</p>
-          </div>
+          </div>}
         </section>
-        <section className="mx-auto mt-16 max-w-7xl px-5" aria-label="Status pages">
-          <h2 className="text-2xl font-bold tracking-tight">Is it down? Status pages by service</h2>
-          <div className="mt-4 grid grid-cols-2 gap-x-6 gap-y-2 text-sm sm:grid-cols-3 lg:grid-cols-4">{STATUS_PAGES.map((s) => <Link key={s.id} to="/status/$slug" params={{ slug: s.id }} className="text-muted-foreground hover:text-primary">Is {s.name} down?</Link>)}</div>
+
+        <section id="guides" className="mx-auto max-w-[90rem] scroll-mt-24 px-4 py-4 sm:px-5" aria-labelledby="guides-title">
+          <h2 id="guides-title" className="text-3xl font-bold tracking-tight">Guides for a bad day</h2>
+          <p className="mt-1 max-w-3xl text-muted-foreground">Written from the providers' own documents and from the incident lists this board reads.</p>
+          <ul className="mt-6 grid gap-3 md:grid-cols-2 xl:grid-cols-3">{GUIDES.map((guide) => <li key={guide.slug}><a href={`/guides/${guide.slug}`} className="block h-full rounded-2xl border border-border bg-card p-6 transition hover:border-primary/50"><span className="block font-semibold">{guide.h1}</span><span className="mt-2 block text-sm leading-relaxed text-muted-foreground">{guide.desc}</span></a></li>)}</ul>
+        </section>
+
+        <section id="all-services" className="mx-auto max-w-[90rem] scroll-mt-24 px-4 pt-12 sm:px-5" aria-labelledby="all-services-title">
+          <h2 id="all-services-title" className="text-2xl font-bold tracking-tight">Is it down? Status pages by service</h2>
+          <p className="mt-2 max-w-3xl text-sm leading-relaxed text-muted-foreground">These {GUIDE_LIST.length} pages show the live state and explain the error codes, the limits and what to do meanwhile.</p>
+          <ul className="mt-3 grid grid-cols-1 gap-x-6 text-sm min-[420px]:grid-cols-2 sm:grid-cols-3 lg:grid-cols-4">{GUIDE_LIST.map((page) => <li key={page.slug}><a href={`/status/${page.slug}`} className="flex min-h-11 items-center text-foreground hover:text-primary">Is {page.svc.name} down?</a></li>)}</ul>
+          <h3 className="mt-6 font-semibold">Live reading only</h3>
+          <ul className="mt-1 grid grid-cols-2 gap-x-6 text-sm sm:grid-cols-3 lg:grid-cols-6">{LIVE_LIST.map((page) => <li key={page.slug}><a href={`/status/${page.slug}`} className="flex min-h-11 items-center text-muted-foreground hover:text-primary">{page.svc.name}</a></li>)}</ul>
         </section>
       </main>
 
-      <footer className="border-t border-border py-8">
+      <footer className="mt-12 border-t border-border py-8">
         <div className="mx-auto flex max-w-[90rem] flex-wrap justify-between gap-3 px-4 font-mono text-xs text-muted-foreground sm:px-5">
-          <span>Signalroom · independent, not affiliated with any provider · <a href="/monitor" className="hover:text-foreground">Stack monitor</a> · <a href="/privacy" className="hover:text-foreground">Privacy</a></span>
+          <FooterLinks className="w-full" />
+          <span>Signalroom · independent, not affiliated with any provider</span>
           <span>Shortcuts: <kbd>/</kbd> or <kbd>⌘K</kbd> command · <kbd>r</kbd> refresh · <kbd>i</kbd> issues · <kbd>w</kbd> watchlist · <kbd>n</kbd> NOC</span>
         </div>
       </footer>
 
-      {open && <Detail s={open} r={readings[open.source]} now={clock} hydrated={hydrated} onClose={() => setOpen(null)} watched={watch.includes(open.id)} onWatch={() => toggleWatch(open.id)} onCopy={copyIncident} />}
+      {open && <Detail s={open} r={readings?.[open.source]} loading={!readings && !fullFailed} now={clock} hydrated={hydrated} onClose={() => setOpen(null)} watched={watch.includes(open.id)} onWatch={() => toggleWatch(open.id)} onCopy={copyIncident} />}
 
       {commandOpen && <div className="fixed inset-0 z-50 flex items-start justify-center bg-background/75 px-4 pt-[12vh] backdrop-blur-md" onClick={() => setCommandOpen(false)}>
         <div role="dialog" aria-modal="true" aria-label="Signalroom command menu" className="command-shell w-full max-w-2xl overflow-hidden rounded-3xl border border-border bg-popover shadow-2xl" onClick={(event) => event.stopPropagation()}>
@@ -508,14 +551,14 @@ function Index() {
               <Command.Empty className="px-4 py-10 text-center text-sm text-muted-foreground">No matching service or command.</Command.Empty>
               <Command.Group heading="Actions">
                 <Command.Item value="copy share watchlist stack link" onSelect={() => runCommand(() => void shareWatch())}><Share2 />Copy watchlist stack link<kbd>↵</kbd></Command.Item>
-                <Command.Item value="export download csv spreadsheet" onSelect={() => runCommand(exportCsv)}><FileSpreadsheet />Export readings as CSV<kbd>CSV</kbd></Command.Item>
-                <Command.Item value="export download json data" onSelect={() => runCommand(exportJson)}><FileJson />Export full evidence as JSON<kbd>JSON</kbd></Command.Item>
+                <Command.Item value="export download csv spreadsheet" onSelect={() => runCommand(() => void exportCsv())}><FileSpreadsheet />Export readings as CSV<kbd>CSV</kbd></Command.Item>
+                <Command.Item value="export download json data" onSelect={() => runCommand(() => void exportJson())}><FileJson />Export full evidence as JSON<kbd>JSON</kbd></Command.Item>
                 <Command.Item value="toggle compact noc cards density view" onSelect={() => runCommand(() => setView((value) => value === "cards" ? "noc" : "cards"))}>{view === "cards" ? <List /> : <LayoutGrid />}{view === "cards" ? "Switch to compact NOC view" : "Switch to card view"}<kbd>N</kbd></Command.Item>
                 <Command.Item value="show filter issues incidents only" onSelect={() => runCommand(() => setOnlyIssues((value) => !value))}><AlertTriangle />{onlyIssues ? "Show all services" : "Show issues only"}<kbd>I</kbd></Command.Item>
                 <Command.Item value="enable browser watchlist notifications alerts" onSelect={() => runCommand(() => void enableNotify())}><Bell />Enable watchlist browser alerts<kbd>TAB</kbd></Command.Item>
               </Command.Group>
               <Command.Group heading="Services · select to inspect · star to watch">
-                {rows.map(({ s, level }) => <Command.Item key={s.id} value={`${s.name} ${s.category} ${SOURCES[s.source]?.label} ${s.id}`} onSelect={() => runCommand(() => setOpen(s))}>
+                {rows.map(({ s, level }) => <Command.Item key={s.id} value={`${s.name} ${s.category} ${SOURCES[s.source]?.label} ${s.id}`} onSelect={() => runCommand(() => openService(s))}>
                   <ServiceIcon source={s.source} className="h-4 w-4" /><span className="min-w-0 flex-1 truncate">{s.name}</span><span className={`mr-2 flex items-center gap-1.5 text-[11px] ${TXT[level]}`}><Dot level={level} size="h-1.5 w-1.5" />{LEVEL_LABEL[level]}</span>
                   <button tabIndex={-1} aria-label={`Toggle ${s.name} watchlist`} onClick={(event) => { event.stopPropagation(); toggleWatch(s.id); }} className={`rounded p-1 ${watch.includes(s.id) ? "text-primary" : "text-muted-foreground/40"}`}><Star className={`h-4 w-4 ${watch.includes(s.id) ? "fill-current" : ""}`} /></button>
                 </Command.Item>)}
@@ -529,7 +572,15 @@ function Index() {
   );
 }
 
-function Detail({ s, r, now, hydrated, onClose, watched, onWatch, onCopy }: { s: Service; r: Reading | undefined; now: number; hydrated: boolean; onClose: () => void; watched: boolean; onWatch: () => void; onCopy: (incident: SourceIncident) => Promise<void> }) {
+const byName = <T extends { svc: Service }>(a: T, b: T) => a.svc.name.localeCompare(b.svc.name);
+const GUIDE_LIST = PAGES.filter((page) => page.kind === "guide").sort(byName);
+const LIVE_LIST = PAGES.filter((page) => page.kind === "live").sort(byName);
+
+function ShowAll({ label, busy, onClick }: { label: string; busy: boolean; onClick: () => void }) {
+  return <button onClick={onClick} disabled={busy} className="mt-4 inline-flex min-h-11 items-center gap-2 rounded-full border border-border bg-card px-5 text-sm text-muted-foreground transition hover:border-primary/50 hover:text-foreground disabled:opacity-70"><ChevronDown className="h-4 w-4" />{busy ? "Loading…" : label}</button>;
+}
+
+function Detail({ s, r, loading, now, hydrated, onClose, watched, onWatch, onCopy }: { s: Service; r: Reading | undefined; loading: boolean; now: number; hydrated: boolean; onClose: () => void; watched: boolean; onWatch: () => void; onCopy: (incident: SourceIncident) => Promise<void> }) {
   const { level, matched } = serviceLevel(s, r);
   const incidents = r ? relevantIncidents(s, r.incidents) : [];
   return (
@@ -540,19 +591,19 @@ function Detail({ s, r, now, hydrated, onClose, watched, onWatch, onCopy }: { s:
           <button autoFocus onClick={onClose} aria-label="Close service details" className="rounded-full border border-border p-2 text-muted-foreground transition hover:text-foreground"><X className="h-4 w-4" /></button>
         </div>
         <div className="mt-6 flex items-center gap-4"><span className="grid h-14 w-14 place-items-center rounded-2xl border border-border bg-muted text-primary"><ServiceIcon source={s.source} className="h-7 w-7" /></span><h2 id="service-detail-title" className="text-3xl font-bold">{s.name}</h2></div>
-        <div className="mt-4 flex flex-wrap items-center gap-2"><StatusPill level={level} />{r?.stale && <span className="rounded-full border border-warn/25 bg-warn/10 px-2 py-1 text-xs text-warn">Last good reading</span>}</div>
+        <div className="mt-4 flex flex-wrap items-center gap-2" aria-live="polite">{loading ? <span className="text-sm text-muted-foreground">Loading the full reading…</span> : <StatusPill level={level} />}{r?.stale && <span className="rounded-full border border-warn/25 bg-warn/10 px-2 py-1 text-xs text-warn">Last good reading</span>}</div>
         {r?.description && <p className="mt-3 text-sm leading-relaxed text-muted-foreground">Provider headline: “{r.description}”</p>}
         {r?.error && <p className="mt-2 text-sm text-warn">Latest feed attempt: {r.error}. The displayed health data is from the last successful sync.</p>}
         <div className="mt-6 grid grid-cols-2 gap-2 text-xs">
           <div className="rounded-xl border border-border bg-card p-3"><span className="block font-mono text-[10px] uppercase text-muted-foreground">Last good sync</span><span className="mt-1 block">{ago(r?.fetchedAt, now)}</span><span className="mt-1 block text-muted-foreground">{fmt(r?.fetchedAt, hydrated)}</span></div>
           <div className="rounded-xl border border-border bg-card p-3"><span className="block font-mono text-[10px] uppercase text-muted-foreground">Provider page changed</span><span className="mt-1 block">{ago(r?.updatedAt, now)}</span><span className="mt-1 block text-muted-foreground">{r?.updatedAt ? fmt(r.updatedAt, hydrated) : "Not published"}</span></div>
         </div>
-        <div className="mt-4 rounded-xl border border-border bg-card p-4"><p className="font-mono text-[11px] uppercase text-primary">Before you blame the provider</p><p className="mt-1 text-sm leading-relaxed">{s.tip}</p></div>
+        <div className="mt-4 rounded-xl border border-border bg-card p-4"><p className="font-mono text-[11px] uppercase text-primary">Before you blame the provider</p><p className="mt-1 text-sm leading-relaxed">{s.tip}</p><a href={statusPath(s.id)} className="mt-2 inline-flex min-h-11 items-center text-sm text-primary underline-offset-4 hover:underline">Status page of {s.name}</a></div>
         <h3 className="mt-6 font-semibold">Matched components ({matched.length})</h3>
         <p className="mt-1 text-xs text-muted-foreground">Only these published parts determine this service’s component reading.</p>
         <ul className="mt-3 divide-y divide-border rounded-xl border border-border">
           {matched.map((component, componentIndex) => { const componentStatus = componentLevel(component.status); return <li key={`${component.name}-${componentIndex}`} className="flex items-center justify-between gap-3 px-4 py-2.5 text-sm"><span>{component.name}</span><span className={`flex shrink-0 items-center gap-2 ${TXT[componentStatus]}`}><Dot level={componentStatus} size="h-2 w-2" />{LEVEL_LABEL[componentStatus]}</span></li>; })}
-          {matched.length === 0 && <li className="px-4 py-3 text-sm text-muted-foreground">No matching components published.</li>}
+          {matched.length === 0 && <li className="px-4 py-3 text-sm text-muted-foreground">{loading ? "Loading…" : SOURCES[s.source]!.retired ? `${SOURCES[s.source]!.label} has retired its status page. The old feed ends in ${SOURCES[s.source]!.retired}, so there is no official reading.` : r?.ok ? "No matching components published." : "No reading at the moment. The official page below has the current state."}</li>}
         </ul>
         {incidents.length > 0 && <><h3 className="mt-6 font-semibold">Open incidents affecting {s.name}</h3>{incidents.map((incident) => <article key={incident.id} className="mt-2 rounded-xl border border-border p-4 text-sm"><a href={incident.link} target="_blank" rel="noreferrer" className="font-medium hover:text-primary">{incident.name} <ArrowUpRight className="inline h-3.5 w-3.5" /></a>{incident.latest && <p className="mt-2 leading-relaxed text-muted-foreground">{incident.latest}</p>}<p className="mt-2 font-mono text-[11px] text-muted-foreground">{incident.impact} · {incident.status.replaceAll("_", " ")} · updated {ago(incident.updatedAt, now)}</p><button onClick={() => void onCopy({ ...incident, src: SOURCES[s.source]!.label })} className="mt-3 flex items-center gap-2 rounded-full border border-border px-3 py-1.5 text-xs text-muted-foreground hover:text-foreground"><Copy className="h-3.5 w-3.5" />Copy for Slack</button></article>)}</>}
         <div className="mt-6 flex gap-2">
