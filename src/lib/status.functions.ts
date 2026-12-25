@@ -3,7 +3,7 @@ import { setResponseHeader } from "@tanstack/react-start/server";
 import { SOURCES, LEVEL_RANK, componentLevel, incidentUrl, parseMaintenanceWindow, type Reading, type Incident, type PastIncident } from "./services";
 
 let cache: { at: number; data: Record<string, Reading> } | null = null;
-let pending: Promise<Record<string, Reading>> | null = null;
+let readingSince = 0;
 
 const clip = (t: unknown) => { const v = String(t ?? "").replace(/\s+/g, " ").trim(); return v.length > 500 ? v.slice(0, 497) + "…" : v; };
 
@@ -91,8 +91,9 @@ export async function fetchOne(source: { url: string; page: string }): Promise<R
 
 // One Worker invocation may make at most 50 subrequests (Cloudflare free plan) and there are ~100 feeds,
 // so the board reads them in SLICES parallel requests to /api/feeds.json — each its own invocation.
-const SLICES = 3;
-const DIRECT_BUDGET = 40; // fallback cap when a slice request fails: stay under 50 with headroom
+// With 3 slices one request had about 1 MB of feeds to work through, and Cloudflare stopped some of them (error 1102).
+const SLICES = 8;
+const DIRECT_BUDGET = 36; // fallback cap when slice requests fail: with the slices and the edge cache still under 50
 
 async function readFeeds(sources: [string, (typeof SOURCES)[string]][]): Promise<(readonly [string, Reading])[]> {
   const entries: (readonly [string, Reading])[] = [];
@@ -155,16 +156,19 @@ async function loadReadings(): Promise<Record<string, Reading>> {
   return data;
 }
 
-/** All feeds, shared by the board, /status pages and /api/status.json (45 s in-memory cache, one fetch in flight). */
+/**
+ * All feeds, shared by the board, /status pages and /api/status.json (45 s in-memory cache).
+ * While one request reads them, others get the last readings. They must never await its promise: on Cloudflare a promise
+ * ends with the request that made it, and the waiting visitor gets an error page.
+ */
 export async function boardReadings(): Promise<Record<string, Reading>> {
   if (cache && Date.now() - cache.at < 45_000) return cache.data;
-  if (pending) return pending;
-  const request = loadReadings();
-  pending = request;
+  if (cache && Date.now() - cache.at < 300_000 && Date.now() - readingSince < 15_000) return cache.data;
+  readingSince = Date.now();
   try {
-    return await request;
+    return await loadReadings();
   } finally {
-    if (pending === request) pending = null;
+    readingSince = 0;
   }
 }
 
