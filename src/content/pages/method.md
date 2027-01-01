@@ -46,8 +46,9 @@ A provider reports on dozens of parts. The board needs one word for each service
 
 1. We take the parts that belong to the service. For a company with one product these are all of them, for a single product only its own. *GitHub Actions* looks at the part "Actions" and not at "Copilot".
 2. The worst state among these parts counts. One failed part out of ten turns the service red. That is strict on purpose, because it may be the part you need.
-3. Open incidents can make the state worse, never better: impact "critical" or "major" counts as a major outage, "minor" as degraded. An incident with the impact "none" changes nothing, but it is listed.
-4. If the provider's own headline says "major" and we look at the whole company, we say so too, even if no part is marked.
+3. If we look at the whole company, the provider's own headline counts as well: "minor" gives at least degraded, "major" or "critical" a major outage, even if no part is marked.
+4. An open incident beside green parts turns the service yellow, and we then write "Open incident". It never makes an outage: its impact rates the incident and not the service, and providers often leave their headline at "All Systems Operational" beside it. We show that headline next to our word. An incident with the impact "none" changes nothing, but it is listed.
+5. An incident without a word from the provider for 14 days no longer changes the state. It stays in the list, and we write how long it has been silent.
 
 We chose the parts by hand from the names in the feed. When a provider renames a part, the service shows "No reading" until we correct it. We find that better than a guess.
 

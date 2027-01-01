@@ -287,26 +287,43 @@ export function incidentUrl(page: string, id: string, shortlink?: unknown): stri
   return `${page.replace(/\/+$/, "")}/incidents/${encodeURIComponent(id)}`;
 }
 
+/**
+ * What an open incident alone says about a service. Its impact ("major", "critical") rates the incident, not the
+ * service: providers leave parts and headline green beside it. So it asks for attention, and never makes an outage.
+ */
 export function incidentLevel(impact: string): Level {
-  if (impact === "critical" || impact === "major") return "major";
-  if (impact === "minor") return "degraded";
+  if (impact === "critical" || impact === "major" || impact === "minor") return "degraded";
   if (impact === "maintenance") return "maintenance";
   return "operational";
 }
 
-export function serviceLevel(svc: Service, r?: Reading): { level: Level; matched: { name: string; status: string }[] } {
-  if (!r || !r.ok) return { level: "unknown", matched: [] };
+/** An incident the provider has not touched for two weeks no longer says anything about today. */
+export const QUIET_DAYS = 14;
+export const daysSince = (iso: string | undefined, at: string | number): number => {
+  const d = ((typeof at === "number" ? at : Date.parse(at)) - Date.parse(iso ?? "")) / 86_400_000;
+  return Number.isFinite(d) ? Math.max(0, Math.floor(d)) : 0;
+};
+
+/** The word for a state. "Degraded" is the provider's word for a part, so an incident beside green parts is named as what it is. */
+export const stateLabel = (level: Level, byIncident = false): string => (byIncident && level === "degraded" ? "Open incident" : LEVEL_LABEL[level]);
+
+/** `byIncident`: parts and headline are better than this state, it comes from an open incident alone. */
+export function serviceLevel(svc: Service, r?: Reading): { level: Level; matched: { name: string; status: string }[]; byIncident: boolean } {
+  if (!r || !r.ok) return { level: "unknown", matched: [], byIncident: false };
   // Unscoped services list plain component names only; "Group > Name" entries exist for scoped products.
   const matched = svc.components ? r.components.filter((c) => svc.components!.includes(c.name)) : r.components.filter((c) => !c.name.includes(" > "));
-  if (svc.components && matched.length === 0) return { level: "unknown", matched };
+  if (svc.components && matched.length === 0) return { level: "unknown", matched, byIncident: false };
   let level: Level = "operational";
   for (const c of matched) { const l = componentLevel(c.status); if (LEVEL_RANK[l] > LEVEL_RANK[level]) level = l; }
-  if (!svc.components && r.indicator === "major" && LEVEL_RANK[level] < 5) level = "major";
+  // The provider's headline speaks for the whole company, so it counts only where the service is the whole company.
+  const headline: Level = svc.components ? "operational" : r.indicator === "major" || r.indicator === "critical" ? "major" : r.indicator === "minor" ? "degraded" : "operational";
+  if (LEVEL_RANK[headline] > LEVEL_RANK[level]) level = headline;
+  let byIncident = false;
   for (const incident of relevantIncidents(svc, r.incidents)) {
     const l = incidentLevel(incident.impact);
-    if (LEVEL_RANK[l] > LEVEL_RANK[level]) level = l;
+    if (LEVEL_RANK[l] > LEVEL_RANK[level] && daysSince(incident.updatedAt, r.fetchedAt) < QUIET_DAYS) { level = l; byIncident = true; }
   }
-  return { level, matched };
+  return { level, matched, byIncident };
 }
 
 /** Incidents whose published affected components overlap this service.

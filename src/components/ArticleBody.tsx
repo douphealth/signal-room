@@ -4,10 +4,16 @@ import { longDate, parseInline, plain, type Article } from "@/lib/article";
 
 const LINK = "text-primary underline underline-offset-4 decoration-primary/40 hover:decoration-primary";
 
+/**
+ * Cloudflare replaces whatever looks like a mail address by "[email protected]", also in a command such as
+ * git clone ssh://git@host, and React then draws the whole page again. With the @ in an element of its own it does not match.
+ */
+const code = (x: string) => (x.includes("@") ? x.split(/(@)/).map((part, i) => (part === "@" ? <span key={i}>@</span> : part)) : x);
+
 /** Bold, code, links and source numbers inside a line of text. */
 export function Inline({ x }: { x: string }) {
   return <>{parseInline(x).map((p, i) => {
-    if (p.k === "code") return <code key={i} className="break-words rounded bg-muted px-1.5 py-0.5 font-mono text-[0.86em] text-foreground">{p.x}</code>;
+    if (p.k === "code") return <code key={i} className="break-words rounded bg-muted px-1.5 py-0.5 font-mono text-[0.86em] text-foreground">{code(p.x)}</code>;
     if (p.k === "b") return <strong key={i} className="font-semibold text-foreground">{p.x}</strong>;
     if (p.k === "i") return <em key={i}>{p.x}</em>;
     if (p.k === "ref") return <a key={i} href={`#source-${p.n}`} aria-label={`Source ${p.n}`} className="ml-0.5 align-super font-mono text-[0.7em] text-primary hover:underline">[{p.n}]</a>;

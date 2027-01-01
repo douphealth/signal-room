@@ -20,6 +20,12 @@ const ORIGIN = SEO.origin.replace(/\/$/, "");
 // Optional Google AdSense (auto ads). Set SEO.adsenseClient = "ca-pub-…" in src/seo.config.ts to enable the
 // head script and /ads.txt; empty = no ad code shipped at all.
 const ADSENSE = String((SEO as { adsenseClient?: string }).adsenseClient ?? "").trim();
+/**
+ * The ad script changes the page as soon as it runs. When it ran before React had taken over the server's HTML, React
+ * threw the page away and drew it again (error 418, about one visit in four to the home page). So it is added once the
+ * last part of the page belongs to React, and at the latest six seconds after loading.
+ */
+const AD_SCRIPT = `<meta name="google-adsense-account" content="${ADSENSE}"/><script>(function(n){function ready(){var l=document.querySelectorAll("main,footer"),e=l[l.length-1],k;for(k in e)if(k.indexOf("__reactFiber")===0)return true}function add(){if(!ready()&&n++<40)return setTimeout(add,150);var s=document.createElement("script");s.async=true;s.crossOrigin="anonymous";s.src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=${ADSENSE}";document.head.appendChild(s)}if(document.readyState==="complete")add();else addEventListener("load",add)})(0)</script>`;
 const CANON_HOST = new URL(ORIGIN).hostname;
 // Site-wide social preview image (1200x630, public/og-image.png). Used only on pages that set no og:image.
 const OG_IMAGE = `${ORIGIN}${(SEO as { ogImage?: string }).ogImage ?? "/og-image.png"}`;
@@ -126,7 +132,7 @@ export function seoRewrite(request: Request, response: Response): Response {
           if (!s.twCard) html += `<meta name="twitter:card" content="summary_large_image"/>`;
         }
         if (!s.robots) html += `<meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1"/>`;
-        if (ADSENSE && adsAllowed(canonicalPath(url.pathname))) html += `<script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=${ADSENSE}" crossorigin="anonymous"></script>`;
+        if (ADSENSE && adsAllowed(canonicalPath(url.pathname))) html += AD_SCRIPT;
         if (html) end.before(html, { html: true });
       });
     } })

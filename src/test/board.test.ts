@@ -50,8 +50,7 @@ describe("status page view", () => {
 
   it("says when a state comes from an incident alone", () => {
     const now = pageNow(github, () => reading({ incidents: [incident("x", { impact: "critical" })] }));
-    expect(now.level).toBe("major");
-    expect(now.byIncident).toBe(true);
+    expect([now.level, now.byIncident, now.impact]).toEqual(["degraded", true, "critical"]);
     expect(now.headline).toBe("All Systems Operational");
     const broken = pageNow(github, () => reading({ components: [{ name: "API", status: "major_outage" }], incidents: [incident("x", { impact: "critical" })] }));
     expect(broken.byIncident).toBe(false);

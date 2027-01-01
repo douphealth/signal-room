@@ -2,7 +2,7 @@ import { createFileRoute, notFound } from "@tanstack/react-router";
 import { queryOptions, useQuery } from "@tanstack/react-query";
 import { ArrowLeft, ArrowUpRight } from "lucide-react";
 import { getPageHistory, getPageNow } from "@/lib/status.functions";
-import { LEVEL_LABEL, SOURCES, fmtDuration, type Incident, type Level } from "@/lib/services";
+import { LEVEL_LABEL, QUIET_DAYS, SOURCES, daysSince, fmtDuration, stateLabel, type Incident, type Level } from "@/lib/services";
 import { pageFor, relatedPages, serviceById, type StatusPageDef } from "@/lib/pages";
 import type { PageHistory, PageNow } from "@/lib/board";
 import { parseArticle, type Article } from "@/lib/article";
@@ -45,19 +45,24 @@ export const Route = createFileRoute("/status/$slug")({
 const TONE: Record<Level, string> = { operational: "text-ok", degraded: "text-warn", partial: "text-partial", major: "text-major", maintenance: "text-maint", unknown: "text-unknown" };
 const DOT: Record<Level, string> = { operational: "bg-ok", degraded: "bg-warn", partial: "bg-partial", major: "bg-major", maintenance: "bg-maint", unknown: "bg-unknown" };
 
-function verdict(name: string, { level, byIncident, components, retired }: PageNow, label: string): string {
+function verdict(name: string, { level, byIncident, impact, heardAt, checkedAt, components, incidentTotal, retired }: PageNow, label: string): string {
   if (retired) return `No official feed can say it. ${label} has retired its public status page, and the old feed, last written to in ${retired}, still claims that all is well. Below is how to find out for yourself.`;
-  if (level === "operational") return `No. ${name} is operational according to ${label}'s official status page, with no active incident affecting it.`;
+  if (level === "operational") {
+    const fine = `No. ${name} is operational according to ${label}'s official status page`;
+    if (!incidentTotal) return `${fine}, with no active incident affecting it.`;
+    const many = incidentTotal > 1, quiet = daysSince(heardAt, checkedAt);
+    return `${fine}. It still lists ${many ? "incidents" : "an incident"} as open${quiet >= QUIET_DAYS ? `, but has not written about ${many ? "them" : "it"} for ${quiet} days (last on ${day(heardAt)})` : impact ? "" : `, without calling ${many ? "them" : "it"} a problem`}.`;
+  }
   if (level === "maintenance") return `${name} is under scheduled maintenance according to ${label}'s official status page. Some features may be briefly unavailable.`;
   if (level === "unknown") return `We could not get a current reading for ${name} from ${label}'s official status feed. Check the official page linked below.`;
-  if (byIncident) return `In part. ${components.every((c) => c.level === "operational") ? `All parts of ${name} are marked as working` : `No part of ${name} is marked as badly as that`}, but the official status page also lists an open incident rated ${level === "major" ? "major" : "minor"}.`;
+  if (byIncident) return `In part. ${!components.length ? `${label}'s headline is milder` : components.every((c) => c.level === "operational") ? `All parts of ${name} are marked as working` : `No part of ${name} is marked as badly as that`}, but the official status page also lists an open incident with the impact "${impact ?? "minor"}".`;
   if (level === "degraded") return `Partly. ${name} works, but its official status page reports a minor problem or reduced speed.`;
   if (level === "partial") return `Partly. The official status page reports a partial outage of ${name}: some customers or functions are affected.`;
   return `Yes, at least in part. The official status page rates a current problem with ${name} as major.`;
 }
 
-function State({ level }: { level: Level }) {
-  return <span className={`inline-flex items-center gap-2 whitespace-nowrap font-medium ${TONE[level]}`}><span aria-hidden="true" className={`h-2 w-2 shrink-0 rounded-full ${DOT[level]}`} />{LEVEL_LABEL[level]}</span>;
+function State({ level, byIncident }: { level: Level; byIncident?: boolean | undefined }) {
+  return <span className={`inline-flex items-center gap-2 whitespace-nowrap font-medium ${TONE[level]}`}><span aria-hidden="true" className={`h-2 w-2 shrink-0 rounded-full ${DOT[level]}`} />{stateLabel(level, byIncident)}</span>;
 }
 
 function StatusPage() {
@@ -84,7 +89,7 @@ function StatusPage() {
         <p className="mt-4 font-mono text-xs uppercase tracking-[0.2em] text-muted-foreground">{page.svc.category} · live status</p>
         <h1 className="mt-2 text-4xl font-bold tracking-tight md:text-6xl">Is {name} down?</h1>
         <section className="mt-8 rounded-2xl border border-border bg-card p-6" aria-live="polite">
-          <p className={`font-mono text-sm font-semibold uppercase ${TONE[now.level]}`}>{LEVEL_LABEL[now.level]}{now.stale ? " · cached reading" : ""}</p>
+          <p className={`font-mono text-sm font-semibold uppercase ${TONE[now.level]}`}>{stateLabel(now.level, now.byIncident)}{now.stale ? " · cached reading" : ""}</p>
           <p className="mt-3 text-xl leading-relaxed">{verdict(name, now, src.label)}{now.incidentTotal > 0 && <> <a href="#incidents" className="text-primary underline underline-offset-4">See the {now.incidentTotal === 1 ? "open incident" : `${now.incidentTotal} open incidents`}</a>.</>}</p>
           <p className="mt-4 font-mono text-xs leading-relaxed text-muted-foreground">{now.retired ? <>Old feed read {fmt(now.checkedAt)}</> : <>Checked {fmt(now.checkedAt)} · provider updated {fmt(now.changedAt)}</>}{now.headline && <> · provider&apos;s headline <q data-provider>{now.headline}</q></>} · source <a href={src.page} target="_blank" rel="noreferrer" className="underline underline-offset-4 hover:text-foreground">{src.label} status <ArrowUpRight aria-hidden="true" className="inline h-3 w-3" /></a></p>
         </section>
@@ -116,7 +121,7 @@ function Parts({ page, now }: { page: StatusPageDef; now: PageNow }) {
     <div className="mt-4 grid gap-3 md:grid-cols-2">{page.parts.map(({ id, anchor }) => {
       const s = serviceById(id)!, part = now.parts.find((p) => p.id === id);
       return <article key={id} id={anchor} className="scroll-mt-20 rounded-2xl border border-border bg-card p-5 target:border-primary">
-        <div className="flex flex-wrap items-center justify-between gap-2"><h3 className="text-lg font-semibold">{s.name}</h3><span className="text-sm"><State level={part?.level ?? "unknown"} /></span></div>
+        <div className="flex flex-wrap items-center justify-between gap-2"><h3 className="text-lg font-semibold">{s.name}</h3><span className="text-sm"><State level={part?.level ?? "unknown"} byIncident={part?.byIncident} /></span></div>
         <p className="mt-2 text-sm leading-relaxed text-muted-foreground">{s.note}. {s.tip}</p>
         {part && part.components.length > 1 && <ul className="mt-3 space-y-1 text-sm">{part.components.map((c, i) => <li key={i} className="flex justify-between gap-3"><span data-provider className="min-w-0 break-words text-muted-foreground">{c.name}</span><State level={c.level} /></li>)}</ul>}
       </article>;
@@ -128,7 +133,7 @@ function OpenIncidents({ name, now, official }: { name: string; now: PageNow; of
   return <section className="mt-12" aria-labelledby="incidents"><h2 id="incidents" className="scroll-mt-20 text-2xl font-bold tracking-tight">Open {name} incidents</h2>
     {now.incidents.length ? <><ul className="mt-4 space-y-3">{now.incidents.map((i: Incident) => <li key={i.id} className="rounded-xl border border-border p-4">
       <a href={i.link} target="_blank" rel="noreferrer" className="inline-flex min-h-11 items-center font-semibold hover:text-primary"><span><span data-provider>{i.name}</span> <ArrowUpRight aria-hidden="true" className="inline h-3 w-3" /></span></a>
-      <p className="font-mono text-[11px] text-muted-foreground">{i.status.replaceAll("_", " ")} · impact {i.impact} · updated {fmt(i.updatedAt)}</p>
+      <p className="font-mono text-[11px] text-muted-foreground">{i.status.replaceAll("_", " ")} · impact {i.impact}{i.createdAt ? ` · opened ${day(i.createdAt)}` : ""} · updated {fmt(i.updatedAt)}{daysSince(i.updatedAt, now.checkedAt) >= QUIET_DAYS ? `, ${daysSince(i.updatedAt, now.checkedAt)} days ago` : ""}</p>
       {i.latest && <p className="mt-2 text-sm text-muted-foreground">Provider: <q data-provider cite={i.link}>{i.latest}</q></p>}</li>)}</ul>
       {now.incidentTotal > now.incidents.length && <p className="mt-3 text-sm text-muted-foreground">{now.incidentTotal - now.incidents.length} more on the <a href={official} target="_blank" rel="noreferrer" className="text-primary underline underline-offset-4">official status page</a>.</p>}</>
       : <p className="mt-3 text-muted-foreground">{now.ok ? `No unresolved incident affecting ${name} is published right now.` : "The feed could not be read a moment ago, so open incidents are unknown."}</p>}
