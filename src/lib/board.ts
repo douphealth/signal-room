@@ -26,6 +26,10 @@ export interface BoardRow {
   /** Number of matched components, and the state of the first 24 as one letter each. */
   n: number; strip: string;
   stale?: true; synced?: string | undefined; changed?: string | undefined;
+  /** The state comes from an open incident alone. */
+  byIncident?: true;
+  /** The provider's own headline, kept where the card shows a problem or an open incident. */
+  says?: string;
   top?: { name: string; impact: string; updatedAt: string };
 }
 /** A maintenance group as the home page first shows it: the count and a few windows, without the provider's text. */
@@ -59,11 +63,13 @@ export function allGroups(readings: Record<string, Reading>): MaintenanceGroup[]
 export function boardView(readings: Record<string, Reading>, limit = { incidents: 8, groups: 6, windows: 3 }): BoardView {
   const rows = SERVICES.map((s): BoardRow => {
     const r = readings[s.source];
-    const { level, matched } = serviceLevel(s, r);
+    const { level, matched, byIncident } = serviceLevel(s, r);
     const top = relevantIncidents(s, r?.incidents ?? [])[0];
+    const says = level !== "unknown" && (level !== "operational" || top) ? quote(r?.description, 60) : undefined;
     return {
       id: s.id, level, n: matched.length, strip: matched.slice(0, 24).map((c) => LETTER[componentLevel(c.status)]).join(""),
       ...(r?.stale ? { stale: true as const } : {}), synced: r?.fetchedAt, changed: r?.updatedAt,
+      ...(byIncident ? { byIncident: true as const } : {}), ...(says ? { says } : {}),
       ...(top ? { top: { name: top.name, impact: top.impact, updatedAt: top.updatedAt } } : {}),
     };
   });
@@ -78,11 +84,13 @@ export function boardView(readings: Record<string, Reading>, limit = { incidents
   };
 }
 
-export interface PartNow { id: string; level: Level; components: { name: string; level: Level }[] }
+export interface PartNow { id: string; level: Level; byIncident?: true; components: { name: string; level: Level }[] }
 export interface PageNow {
   ok: boolean; stale: boolean; level: Level; checkedAt: string; changedAt?: string | undefined;
   /** The state comes from an open incident alone: every part is marked better than that. */
   byIncident: boolean;
+  /** The worst impact the provider gives its open incidents, and the day it last wrote about one of them. */
+  impact?: string | undefined; heardAt?: string | undefined;
   /** The provider's own headline, e.g. "All Systems Operational". */
   headline?: string | undefined;
   components: { name: string; level: Level }[]; componentTotal: number;
@@ -103,17 +111,18 @@ export function pageNow(page: StatusPageDef, read: (source: string) => Reading |
   const retired = SOURCES[page.svc.source]?.retired;
   // An abandoned feed says "operational" for ever, so nothing in it may be shown as today's state.
   if (retired) return { ok: r.ok, stale: false, level: "unknown", checkedAt: r.lastAttemptAt ?? r.fetchedAt, changedAt: r.updatedAt, byIncident: false, components: [], componentTotal: 0, parts: [], incidents: [], incidentTotal: 0, work: [], retired };
-  const { level, matched } = serviceLevel(page.svc, r);
+  const { level, matched, byIncident } = serviceLevel(page.svc, r);
   const open = r.ok ? relevantIncidents(page.svc, r.incidents) : [];
+  const impact = ["critical", "major", "minor"].find((word) => open.some((i) => i.impact === word));
   return {
     ok: r.ok, stale: Boolean(r.stale), level, checkedAt: r.lastAttemptAt ?? r.fetchedAt, changedAt: r.updatedAt,
-    byIncident: open.length > 0 && matched.length > 0 && matched.every((c) => LEVEL_RANK[componentLevel(c.status)] < LEVEL_RANK[level]), headline: r.ok ? quote(r.description, 80) : undefined,
+    byIncident, ...(impact ? { impact } : {}), ...(open.length ? { heardAt: open.reduce((m, i) => (i.updatedAt > m ? i.updatedAt : m), "") } : {}), headline: r.ok ? quote(r.description, 80) : undefined,
     components: states(matched, 24), componentTotal: matched.length,
     parts: page.parts.map(({ id }) => {
       const s = serviceById(id)!;
       const own = read(s.source) ?? r;
       const p = serviceLevel(s, own);
-      return { id, level: p.level, components: states(p.matched, 12) };
+      return { id, level: p.level, ...(p.byIncident ? { byIncident: true as const } : {}), components: states(p.matched, 12) };
     }),
     incidents: open.slice(0, 6).map((i) => brief(i)), incidentTotal: open.length,
     work: (r.ok ? relevantIncidents(page.svc, r.maintenances) : []).slice(0, 4).map((i) => { const b = brief(i); delete b.latest; return b; }),

@@ -22,8 +22,8 @@ import { PAGES, statusPath } from "@/lib/pages";
 import { GUIDES } from "@/lib/guides";
 import { FooterLinks } from "@/components/SiteChrome";
 import {
-  SERVICES, SOURCES, LEVEL_LABEL, LEVEL_RANK, FEED_FORMAT, componentLevel,
-  serviceLevel, relevantIncidents, displayAffected, type Level, type Category,
+  SERVICES, SOURCES, LEVEL_LABEL, LEVEL_RANK, FEED_FORMAT, QUIET_DAYS, componentLevel, daysSince,
+  serviceLevel, stateLabel, relevantIncidents, displayAffected, type Level, type Category,
   type Service, type Reading, type SourceIncident,
 } from "@/lib/services";
 
@@ -87,18 +87,28 @@ function fmt(iso: string | undefined, local = true) {
 function fmtDay(day: string) {
   return new Intl.DateTimeFormat("en-US", { weekday: "short", month: "short", day: "numeric", timeZone: "UTC" }).format(new Date(`${day}T00:00:00Z`));
 }
+/** Said from the second day on, with the year: some incidents stay open for months. */
+function opened(iso: string | undefined, at: number) {
+  return iso && daysSince(iso, at) >= 2 ? ` · opened ${new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" }).format(new Date(iso))}` : "";
+}
 function ago(iso: string | undefined, at = Date.now()) {
   if (!iso || !Number.isFinite(Date.parse(iso))) return "time unavailable";
   const s = Math.max(0, (at - Date.parse(iso)) / 1000);
   return s < 10 ? "just now" : s < 60 ? `${Math.floor(s)}s ago` : s < 3600 ? `${Math.floor(s / 60)}m ago` : s < 86400 ? `${Math.floor(s / 3600)}h ago` : `${Math.floor(s / 86400)}d ago`;
 }
 
+/** How long a provider has been silent about an open incident. Two weeks without a word are said as such. */
+function heard(iso: string, at: number) {
+  const days = daysSince(iso, at);
+  return days >= QUIET_DAYS ? `no update for ${days} days` : `updated ${ago(iso, at)}`;
+}
+
 function Dot({ level, size = "h-2.5 w-2.5" }: { level: Level; size?: string }) {
   return <span className={`inline-block shrink-0 rounded-full ${size} ${DOT[level]} ${level !== "operational" && level !== "unknown" ? "pulse-dot" : ""}`} />;
 }
 
-function StatusPill({ level }: { level: Level }) {
-  return <span className={`inline-flex items-center gap-2 rounded-full border px-2.5 py-1 text-xs font-semibold ${PILL[level]} ${TXT[level]}`}><Dot level={level} size="h-1.5 w-1.5" />{LEVEL_LABEL[level]}</span>;
+function StatusPill({ level, byIncident }: { level: Level; byIncident?: boolean | undefined }) {
+  return <span className={`inline-flex items-center gap-2 rounded-full border px-2.5 py-1 text-xs font-semibold ${PILL[level]} ${TXT[level]}`}><Dot level={level} size="h-1.5 w-1.5" />{stateLabel(level, byIncident)}</span>;
 }
 
 async function copyText(text: string) {
@@ -256,7 +266,7 @@ function Index() {
     for (const row of rows) {
       const before = prevLevels.current[row.s.id];
       if (notify && before && before !== row.level && watch.includes(row.s.id) && typeof Notification !== "undefined" && Notification.permission === "granted") {
-        new Notification(`${row.s.name}: ${LEVEL_LABEL[row.level]}`, { body: `Was ${LEVEL_LABEL[before]} · source ${SOURCES[row.s.source]?.label}` });
+        new Notification(`${row.s.name}: ${stateLabel(row.level, row.byIncident)}`, { body: `Was ${LEVEL_LABEL[before]} · source ${SOURCES[row.s.source]?.label}` });
       }
       prevLevels.current[row.s.id] = row.level;
     }
@@ -296,11 +306,11 @@ function Index() {
     const readings = await loadAll();
     if (!readings) return;
     const cell = (value: unknown) => `"${String(value ?? "").replaceAll('"', '""')}"`;
-    const lines = [["service", "category", "status", "active_incidents", "reading", "source", "last_good_sync", "provider_updated"], ...rows.map((row) => [
-      row.s.name, row.s.category, LEVEL_LABEL[serviceLevel(row.s, readings[row.s.source]).level], relevantIncidents(row.s, readings[row.s.source]?.incidents ?? []).length,
+    const lines = [["service", "category", "status", "active_incidents", "reading", "source", "last_good_sync", "provider_updated"], ...rows.map((row) => { const state = serviceLevel(row.s, readings[row.s.source]); return [
+      row.s.name, row.s.category, stateLabel(state.level, state.byIncident), relevantIncidents(row.s, readings[row.s.source]?.incidents ?? []).length,
       readings[row.s.source]?.stale ? "cached" : readings[row.s.source]?.ok ? "current" : "unavailable",
       SOURCES[row.s.source]?.page, readings[row.s.source]?.fetchedAt, readings[row.s.source]?.updatedAt,
-    ])];
+    ]; })];
     saveFile(`signalroom-${new Date().toISOString().slice(0, 16)}.csv`, lines.map((line) => line.map(cell).join(",")).join("\n"), "text/csv;charset=utf-8");
     toast.success("CSV exported with status, incident counts and source timestamps.");
   };
@@ -312,7 +322,7 @@ function Index() {
       generatedAt: new Date().toISOString(),
       methodology: "Official public status feeds of the providers; no synthetic uptime claims.",
       watchlist: watch,
-      services: SERVICES.map((service) => { const { level, matched } = serviceLevel(service, readings[service.source]); return { id: service.id, name: service.name, category: service.category, status: level, matchedComponents: matched, source: SOURCES[service.source]?.page, reading: readings[service.source] }; }),
+      services: SERVICES.map((service) => { const { level, matched, byIncident } = serviceLevel(service, readings[service.source]); return { id: service.id, name: service.name, category: service.category, status: level, fromIncidentOnly: byIncident, matchedComponents: matched, source: SOURCES[service.source]?.page, reading: readings[service.source] }; }),
       incidents: allIncidents(readings),
       maintenance: allGroups(readings).flatMap((group) => group.items),
     };
@@ -408,7 +418,7 @@ function Index() {
           </div>
 
           {view === "cards" ? <div className="grid gap-3 py-6 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4">
-            {shown.map(({ s, level, n, strip, stale, synced, changed, top: incident }, index) => {
+            {shown.map(({ s, level, byIncident, says, n, strip, stale, synced, changed, top: incident }, index) => {
               return <article key={s.id} className={`rise group ${level !== "operational" && level !== "unknown" ? "border-l-4 " + (level === "major" ? "border-l-major" : level === "partial" ? "border-l-partial" : level === "maintenance" ? "border-l-maint" : "border-l-warn") : ""} relative overflow-hidden rounded-2xl border border-border bg-card p-5 transition duration-300 hover:-translate-y-1 hover:border-primary/40 hover:glow`} style={{ animationDelay: `${Math.min(index, 12) * 35}ms` }}>
                 <div className="flex items-start justify-between gap-3">
                   <button onClick={() => openService(s)} className="flex min-w-0 items-center gap-3 text-left" aria-label={`Open ${s.name} details`}>
@@ -421,24 +431,25 @@ function Index() {
                   {incident ? <span className={incident.impact === "none" ? "text-muted-foreground" : "text-foreground"}>{incident.impact !== "none" && <AlertTriangle className="mr-1 inline h-3.5 w-3.5 text-warn" />}{incident.impact === "none" ? "Provider update: " : ""}<q data-provider="" className="before:content-none after:content-none">{incident.name}</q></span> : s.note}
                 </button>
                 <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
-                  <StatusPill level={level} />
+                  <StatusPill level={level} byIncident={byIncident} />
                   {stale && <span className="rounded-full border border-warn/25 bg-warn/10 px-2 py-0.5 font-mono text-[10px] text-warn">CACHED READING</span>}
                 </div>
+                {says && <p className="mt-2 text-xs text-muted-foreground">{SOURCES[s.source]?.label} headline: <q data-provider="">{says}</q></p>}
                 <div className="mt-4 flex gap-0.5" role="img" aria-label={`${n} published components`}>{[...strip].map((letter, componentIndex) => <span key={componentIndex} title={LEVEL_LABEL[LETTER_LEVEL[letter] ?? "unknown"]} className={`h-1.5 flex-1 rounded-full ${DOT[LETTER_LEVEL[letter] ?? "unknown"]}`} />)}</div>
                 <div className="mt-3 flex items-center justify-between gap-3 font-mono text-[10px] text-muted-foreground">
                   <span>Synced {ago(synced, clock)}</span>
-                  <span className="truncate" title={changed ? `Provider page last changed ${fmt(changed, hydrated)}` : undefined}>{incident ? `Incident ${ago(incident.updatedAt, clock)}` : `${n} comp · Provider ${ago(changed, clock)}`}</span>
+                  <span className="truncate" title={changed ? `Provider page last changed ${fmt(changed, hydrated)}` : undefined}>{incident ? `Incident${daysSince(incident.updatedAt, clock) >= QUIET_DAYS ? ":" : ""} ${heard(incident.updatedAt, clock)}` : `${n} comp · Provider ${ago(changed, clock)}`}</span>
                 </div>
               </article>;
             })}
           </div> : <div className="my-6 overflow-hidden rounded-2xl border border-border bg-card">
             <div className="hidden grid-cols-[minmax(220px,1.4fr)_100px_150px_100px_150px_40px] gap-4 border-b border-border bg-muted/40 px-4 py-2 font-mono text-[10px] uppercase tracking-wider text-muted-foreground md:grid"><span>Service</span><span>Category</span><span>Status</span><span>Parts</span><span>Last good sync</span><span /></div>
             <div className="divide-y divide-border">
-              {shown.map(({ s, level, n, stale, synced, top: incident }) => {
+              {shown.map(({ s, level, byIncident, n, stale, synced, top: incident }) => {
                 return <div key={s.id} className="grid grid-cols-[1fr_auto] items-center gap-3 px-4 py-3 transition hover:bg-accent/50 md:grid-cols-[minmax(220px,1.4fr)_100px_150px_100px_150px_40px] md:gap-4">
                   <button onClick={() => openService(s)} className="flex min-w-0 items-center gap-3 text-left"><ServiceIcon source={s.source} className="h-4 w-4 shrink-0 text-muted-foreground" /><span className="min-w-0"><span className="block truncate text-sm font-medium">{s.name}</span>{incident && <span data-provider="" className="block truncate text-xs text-warn">{incident.name}</span>}</span></button>
                   <span className="hidden font-mono text-[10px] uppercase text-muted-foreground md:block">{s.category}</span>
-                  <span className="hidden md:block"><StatusPill level={level} /></span>
+                  <span className="hidden md:block"><StatusPill level={level} byIncident={byIncident} /></span>
                   <span className="hidden font-mono text-xs text-muted-foreground md:block">{n} matched</span>
                   <span className="hidden font-mono text-xs text-muted-foreground md:block">{ago(synced, clock)}{stale ? " · cached" : ""}</span>
                   <div className="flex items-center gap-2 md:justify-end"><span className="md:hidden"><Dot level={level} /></span><button onClick={() => toggleWatch(s.id)} aria-label={`Toggle ${s.name} watchlist`} className={watch.includes(s.id) ? "text-primary" : "text-muted-foreground/40"}><Star className={`h-4 w-4 ${watch.includes(s.id) ? "fill-current" : ""}`} /></button></div>
@@ -456,7 +467,7 @@ function Index() {
             {incidents.map((incident) => <article key={`${incident.src}-${incident.id}`} className="p-5 transition hover:bg-accent/40">
               <div className="flex flex-wrap items-start gap-3">
                 <a href={incident.link} target="_blank" rel="noreferrer" className="min-w-0 flex-1 rounded-md focus-visible:outline-2 focus-visible:outline-primary">
-                  <span className="flex flex-wrap items-center gap-2"><span className={`rounded-full px-2 py-0.5 font-mono text-[10px] uppercase ${incident.impact === "critical" || incident.impact === "major" ? "bg-major/20 text-[#ff7a7c]" : incident.impact === "minor" ? "bg-warn/20 text-warn" : "bg-maint/20 text-maint"}`}>{incident.impact}</span><span className="font-mono text-xs text-muted-foreground">{incident.src}</span><span className="font-mono text-[11px] text-muted-foreground">{incident.status.replaceAll("_", " ")} · updated {ago(incident.updatedAt, clock)}</span></span>
+                  <span className="flex flex-wrap items-center gap-2"><span className={`rounded-full px-2 py-0.5 font-mono text-[10px] uppercase ${incident.impact === "critical" || incident.impact === "major" ? "bg-major/20 text-[#ff7a7c]" : incident.impact === "minor" ? "bg-warn/20 text-warn" : "bg-maint/20 text-maint"}`}>{incident.impact}</span><span className="font-mono text-xs text-muted-foreground">{incident.src}</span><span className="font-mono text-[11px] text-muted-foreground">{incident.status.replaceAll("_", " ")} · {heard(incident.updatedAt, clock)}{opened(incident.createdAt, clock)}</span></span>
                   <span className="mt-2 block font-medium hover:text-primary"><span data-provider="">{incident.name}</span> <ArrowUpRight className="inline h-3.5 w-3.5" /></span>
                   {incident.latest && <span className="mt-1.5 block max-w-5xl text-sm leading-relaxed text-muted-foreground">{incident.src} writes: <q data-provider="">{incident.latest}</q></span>}
                   {incident.affected.length > 0 && <span className="mt-2 flex flex-wrap gap-1" data-provider="">{displayAffected(incident.affected).map((part) => <span key={part} className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">{part}</span>)}</span>}
@@ -558,8 +569,8 @@ function Index() {
                 <Command.Item value="enable browser watchlist notifications alerts" onSelect={() => runCommand(() => void enableNotify())}><Bell />Enable watchlist browser alerts<kbd>TAB</kbd></Command.Item>
               </Command.Group>
               <Command.Group heading="Services · select to inspect · star to watch">
-                {rows.map(({ s, level }) => <Command.Item key={s.id} value={`${s.name} ${s.category} ${SOURCES[s.source]?.label} ${s.id}`} onSelect={() => runCommand(() => openService(s))}>
-                  <ServiceIcon source={s.source} className="h-4 w-4" /><span className="min-w-0 flex-1 truncate">{s.name}</span><span className={`mr-2 flex items-center gap-1.5 text-[11px] ${TXT[level]}`}><Dot level={level} size="h-1.5 w-1.5" />{LEVEL_LABEL[level]}</span>
+                {rows.map(({ s, level, byIncident }) => <Command.Item key={s.id} value={`${s.name} ${s.category} ${SOURCES[s.source]?.label} ${s.id}`} onSelect={() => runCommand(() => openService(s))}>
+                  <ServiceIcon source={s.source} className="h-4 w-4" /><span className="min-w-0 flex-1 truncate">{s.name}</span><span className={`mr-2 flex items-center gap-1.5 text-[11px] ${TXT[level]}`}><Dot level={level} size="h-1.5 w-1.5" />{stateLabel(level, byIncident)}</span>
                   <button tabIndex={-1} aria-label={`Toggle ${s.name} watchlist`} onClick={(event) => { event.stopPropagation(); toggleWatch(s.id); }} className={`rounded p-1 ${watch.includes(s.id) ? "text-primary" : "text-muted-foreground/40"}`}><Star className={`h-4 w-4 ${watch.includes(s.id) ? "fill-current" : ""}`} /></button>
                 </Command.Item>)}
               </Command.Group>
@@ -581,7 +592,7 @@ function ShowAll({ label, busy, onClick }: { label: string; busy: boolean; onCli
 }
 
 function Detail({ s, r, loading, now, hydrated, onClose, watched, onWatch, onCopy }: { s: Service; r: Reading | undefined; loading: boolean; now: number; hydrated: boolean; onClose: () => void; watched: boolean; onWatch: () => void; onCopy: (incident: SourceIncident) => Promise<void> }) {
-  const { level, matched } = serviceLevel(s, r);
+  const { level, matched, byIncident } = serviceLevel(s, r);
   const incidents = r ? relevantIncidents(s, r.incidents) : [];
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-background/70 backdrop-blur-sm" onClick={onClose}>
@@ -591,7 +602,7 @@ function Detail({ s, r, loading, now, hydrated, onClose, watched, onWatch, onCop
           <button autoFocus onClick={onClose} aria-label="Close service details" className="rounded-full border border-border p-2 text-muted-foreground transition hover:text-foreground"><X className="h-4 w-4" /></button>
         </div>
         <div className="mt-6 flex items-center gap-4"><span className="grid h-14 w-14 place-items-center rounded-2xl border border-border bg-muted text-primary"><ServiceIcon source={s.source} className="h-7 w-7" /></span><h2 id="service-detail-title" className="text-3xl font-bold">{s.name}</h2></div>
-        <div className="mt-4 flex flex-wrap items-center gap-2" aria-live="polite">{loading ? <span className="text-sm text-muted-foreground">Loading the full reading…</span> : <StatusPill level={level} />}{r?.stale && <span className="rounded-full border border-warn/25 bg-warn/10 px-2 py-1 text-xs text-warn">Last good reading</span>}</div>
+        <div className="mt-4 flex flex-wrap items-center gap-2" aria-live="polite">{loading ? <span className="text-sm text-muted-foreground">Loading the full reading…</span> : <StatusPill level={level} byIncident={byIncident} />}{r?.stale && <span className="rounded-full border border-warn/25 bg-warn/10 px-2 py-1 text-xs text-warn">Last good reading</span>}</div>
         {r?.description && <p className="mt-3 text-sm leading-relaxed text-muted-foreground">Provider headline: “{r.description}”</p>}
         {r?.error && <p className="mt-2 text-sm text-warn">Latest feed attempt: {r.error}. The displayed health data is from the last successful sync.</p>}
         <div className="mt-6 grid grid-cols-2 gap-2 text-xs">
@@ -605,7 +616,7 @@ function Detail({ s, r, loading, now, hydrated, onClose, watched, onWatch, onCop
           {matched.map((component, componentIndex) => { const componentStatus = componentLevel(component.status); return <li key={`${component.name}-${componentIndex}`} className="flex items-center justify-between gap-3 px-4 py-2.5 text-sm"><span>{component.name}</span><span className={`flex shrink-0 items-center gap-2 ${TXT[componentStatus]}`}><Dot level={componentStatus} size="h-2 w-2" />{LEVEL_LABEL[componentStatus]}</span></li>; })}
           {matched.length === 0 && <li className="px-4 py-3 text-sm text-muted-foreground">{loading ? "Loading…" : SOURCES[s.source]!.retired ? `${SOURCES[s.source]!.label} has retired its status page. The old feed ends in ${SOURCES[s.source]!.retired}, so there is no official reading.` : r?.ok ? "No matching components published." : "No reading at the moment. The official page below has the current state."}</li>}
         </ul>
-        {incidents.length > 0 && <><h3 className="mt-6 font-semibold">Open incidents affecting {s.name}</h3>{incidents.map((incident) => <article key={incident.id} className="mt-2 rounded-xl border border-border p-4 text-sm"><a href={incident.link} target="_blank" rel="noreferrer" className="font-medium hover:text-primary">{incident.name} <ArrowUpRight className="inline h-3.5 w-3.5" /></a>{incident.latest && <p className="mt-2 leading-relaxed text-muted-foreground">{incident.latest}</p>}<p className="mt-2 font-mono text-[11px] text-muted-foreground">{incident.impact} · {incident.status.replaceAll("_", " ")} · updated {ago(incident.updatedAt, now)}</p><button onClick={() => void onCopy({ ...incident, src: SOURCES[s.source]!.label })} className="mt-3 flex items-center gap-2 rounded-full border border-border px-3 py-1.5 text-xs text-muted-foreground hover:text-foreground"><Copy className="h-3.5 w-3.5" />Copy for Slack</button></article>)}</>}
+        {incidents.length > 0 && <><h3 className="mt-6 font-semibold">Open incidents affecting {s.name}</h3>{incidents.map((incident) => <article key={incident.id} className="mt-2 rounded-xl border border-border p-4 text-sm"><a href={incident.link} target="_blank" rel="noreferrer" className="font-medium hover:text-primary">{incident.name} <ArrowUpRight className="inline h-3.5 w-3.5" /></a>{incident.latest && <p className="mt-2 leading-relaxed text-muted-foreground">{incident.latest}</p>}<p className="mt-2 font-mono text-[11px] text-muted-foreground">{incident.impact} · {incident.status.replaceAll("_", " ")} · {heard(incident.updatedAt, now)}{opened(incident.createdAt, now)}</p><button onClick={() => void onCopy({ ...incident, src: SOURCES[s.source]!.label })} className="mt-3 flex items-center gap-2 rounded-full border border-border px-3 py-1.5 text-xs text-muted-foreground hover:text-foreground"><Copy className="h-3.5 w-3.5" />Copy for Slack</button></article>)}</>}
         <div className="mt-6 flex gap-2">
           <button onClick={onWatch} className="flex flex-1 items-center justify-center gap-2 rounded-full bg-primary px-4 py-2.5 text-sm font-semibold text-primary-foreground"><Star className={`h-4 w-4 ${watched ? "fill-current" : ""}`} />{watched ? "Watching" : "Add to watchlist"}</button>
           <a href={SOURCES[s.source]!.page} target="_blank" rel="noreferrer" className="flex flex-1 items-center justify-center gap-2 rounded-full border border-border px-4 py-2.5 text-center text-sm transition hover:border-primary/50">Official page<ArrowUpRight className="h-4 w-4" /></a>

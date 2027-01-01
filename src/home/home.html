@@ -301,6 +301,10 @@
 
     .tabular-nums { font-variant-numeric: tabular-nums; }
 
+    /* Phones: the key hint goes first, so that the search button does not lie over the name; then the name, which stays readable for screen readers. */
+    @media (max-width: 429px) { #openPaletteBtn kbd { display: none; } }
+    @media (max-width: 379px) { #brandLink > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); } }
+
     /* Subtle top emerald/cyan ambient radial glow in Obsidian Dark mode */
     .dark .ambient-glow {
       background:
